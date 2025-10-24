@@ -573,3 +573,31 @@ func addJitter(interval time.Duration, jitter float64) time.Duration {
 	}
 	return result
 }
+
+// binaryJitter generates a deterministic jitter value using van der Corput sequence in base 2.
+// Returns a value in [0, 1] that spreads databases evenly across the scan interval.
+// Sequence: 0.5, 0.75, 0.25, 0.875, 0.125, 0.625, 0.375, 0.9375, ...
+// Algorithm: Reverse binary representation and interpret as fractional binary.
+func binaryJitter(index int) float64 {
+	result := 0.0
+	denominator := 2.0
+	n := index + 1
+
+	// Extract bits from LSB to MSB and place them after decimal point
+	for n > 0 {
+		if n&1 == 1 {
+			result += 1.0 / denominator
+		}
+		denominator *= 2.0
+		n >>= 1
+	}
+
+	return result
+}
+
+// calculateJitteredDelay calculates the delay before starting directory scan
+// based on database index using binary jitter (van der Corput sequence).
+func calculateJitteredDelay(interval time.Duration, dbIndex int) time.Duration {
+	jitterPercent := binaryJitter(dbIndex)
+	return time.Duration(float64(interval) * jitterPercent)
+}
