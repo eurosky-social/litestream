@@ -418,6 +418,7 @@ func (c *ReplicateCommand) checkForNewDatabases(ctx context.Context) {
 			// Note: Open() starts a monitor goroutine that automatically handles initialization and syncing
 			if err := db.Open(); err != nil {
 				<-c.dbAddSemaphore // Release semaphore
+				databaseOperationErrorsCounter.WithLabelValues("open").Inc()
 				slog.Error("failed to open new database", "path", dbPath, "error", err)
 				continue
 			}
@@ -462,6 +463,7 @@ func (c *ReplicateCommand) checkForNewDatabases(ctx context.Context) {
 
 			// Close the database gracefully
 			if err := db.Close(ctx); err != nil {
+				databaseOperationErrorsCounter.WithLabelValues("close").Inc()
 				slog.Error("error closing deleted database", "path", dbPath, "error", err)
 			}
 
