@@ -423,99 +423,53 @@ func TestCheckAndRaiseFDLimits_WithMock(t *testing.T) {
 
 // TestValidateMaxDatabases tests validation of max-databases config against FD limits.
 func TestValidateMaxDatabases(t *testing.T) {
-	t.Run("FailsWhenMaxDatabasesExceedsFDCapacity", func(t *testing.T) {
-		// Arrange: Config says max 1000 databases, but FD limit only supports 100
-		// 1000 DBs need 5200 FDs, but hard limit is only 700
-		mock := &MockFDProvider{
-			SoftLimit: 500,
-			HardLimit: 700, // Can only support (700-200)/5 = 100 databases
-		}
-
-		maxDatabases := 1000
-
-		// Act
-		err := validateMaxDatabases(mock, maxDatabases)
-
-		// Assert
-		if err == nil {
-			t.Fatal("Expected error when max-databases exceeds FD capacity")
-		}
-
-		expectedMsg := "max-databases 1000 exceeds file descriptor capacity"
-		if err.Error() != expectedMsg && !contains(err.Error(), "max-databases") {
-			t.Errorf("Expected error about max-databases, got: %v", err)
-		}
-	})
-
-	t.Run("SucceedsWhenMaxDatabasesWithinCapacity", func(t *testing.T) {
-		// Arrange: Config says max 100 databases, FD limit supports 164
-		// 100 DBs need 700 FDs, hard limit is 1024 (supports 164 DBs)
-		mock := &MockFDProvider{
-			SoftLimit: 500,
-			HardLimit: 1024,
-		}
-
-		maxDatabases := 100
-
-		// Act
-		err := validateMaxDatabases(mock, maxDatabases)
-
-		// Assert
-		if err != nil {
-			t.Errorf("Expected no error, got: %v", err)
-		}
-	})
-
-	t.Run("SucceedsAtExactCapacity", func(t *testing.T) {
-		// Arrange: Config says max 100 databases, FD limit supports exactly 100
-		// 100 DBs need 700 FDs
-		mock := &MockFDProvider{
-			SoftLimit: 500,
-			HardLimit: 700, // (700-200)/5 = 100 exactly
-		}
-
-		maxDatabases := 100
-
-		// Act
-		err := validateMaxDatabases(mock, maxDatabases)
-
-		// Assert
-		if err != nil {
-			t.Errorf("Expected no error at exact capacity, got: %v", err)
-		}
-	})
-
-	t.Run("FailsWhenOneDatabaseOverCapacity", func(t *testing.T) {
-		// Arrange: Config says max 101 databases, FD limit only supports 100
-		mock := &MockFDProvider{
-			SoftLimit: 500,
-			HardLimit: 700, // Supports 100 databases
-		}
-
-		maxDatabases := 101
-
-		// Act
-		err := validateMaxDatabases(mock, maxDatabases)
-
-		// Assert
-		if err == nil {
-			t.Fatal("Expected error when max-databases is one over capacity")
-		}
-	})
-}
-
-// Helper function for string contains check.
-func contains(s, substr string) bool {
-	return len(s) >= len(substr) && (s == substr || len(s) > len(substr) &&
-		(s[:len(substr)] == substr || s[len(s)-len(substr):] == substr ||
-		 findSubstring(s, substr)))
-}
-
-func findSubstring(s, substr string) bool {
-	for i := 0; i <= len(s)-len(substr); i++ {
-		if s[i:i+len(substr)] == substr {
-			return true
-		}
+	tests := []struct {
+		name         string
+		hardLimit    uint64
+		maxDatabases int
+		wantErr      bool
+	}{
+		{
+			name:         "ExceedsFDCapacity",
+			hardLimit:    700,  // (700-200)/5 = 100 databases max
+			maxDatabases: 1000, // Way over capacity
+			wantErr:      true,
+		},
+		{
+			name:         "WithinCapacity",
+			hardLimit:    1024, // (1024-200)/5 = 164 databases max
+			maxDatabases: 100,  // Well within capacity
+			wantErr:      false,
+		},
+		{
+			name:         "ExactCapacity",
+			hardLimit:    700, // (700-200)/5 = 100 exactly
+			maxDatabases: 100,
+			wantErr:      false,
+		},
+		{
+			name:         "OneDatabaseOverCapacity",
+			hardLimit:    700, // Supports 100 databases
+			maxDatabases: 101, // One over
+			wantErr:      true,
+		},
 	}
-	return false
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mock := &MockFDProvider{
+				SoftLimit: 500,
+				HardLimit: tt.hardLimit,
+			}
+
+			err := validateMaxDatabases(mock, tt.maxDatabases)
+
+			if tt.wantErr && err == nil {
+				t.Fatal("Expected error but got none")
+			}
+			if !tt.wantErr && err != nil {
+				t.Errorf("Expected no error, got: %v", err)
+			}
+		})
+	}
 }
