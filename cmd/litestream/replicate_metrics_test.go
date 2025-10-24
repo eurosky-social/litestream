@@ -98,15 +98,6 @@ func TestMetricsCollectWithoutLabels(t *testing.T) {
 	})
 }
 
-// Helper to extract metric value for testing.
-func getCounterValue(counter prometheus.Counter) (float64, error) {
-	metric := &dto.Metric{}
-	if err := counter.Write(metric); err != nil {
-		return 0, err
-	}
-	return metric.GetCounter().GetValue(), nil
-}
-
 // Helper to extract CounterVec value for specific label values.
 func getCounterVecValue(counterVec *prometheus.CounterVec, labelValues ...string) (float64, error) {
 	counter, err := counterVec.GetMetricWithLabelValues(labelValues...)
