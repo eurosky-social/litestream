@@ -409,6 +409,7 @@ func (c *ReplicateCommand) checkForNewDatabases(ctx context.Context) {
 			db, err := NewDBFromConfig(dbConfigCopy)
 			if err != nil {
 				<-c.dbAddSemaphore // Release semaphore
+				databaseOperationErrorsCounter.WithLabelValues("create").Inc()
 				slog.Error("failed to create DB for new database", "path", dbPath, "error", err)
 				continue
 			}

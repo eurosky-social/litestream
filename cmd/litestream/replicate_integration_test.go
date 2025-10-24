@@ -466,8 +466,9 @@ dbs:
 		t.Fatalf("Failed to get counter value after error: %v", err)
 	}
 
-	if afterValue != initialValue+1 {
-		t.Errorf("Expected database creation error counter to increment by 1, got %f -> %f", initialValue, afterValue)
+	// Counter should increment at least once (may be more due to retry scans)
+	if afterValue <= initialValue {
+		t.Errorf("Expected database creation error counter to increment, got %f -> %f", initialValue, afterValue)
 	}
 
 	t.Logf("SUCCESS: Database creation error was tracked (counter: %f -> %f)", initialValue, afterValue)
