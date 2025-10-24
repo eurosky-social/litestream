@@ -50,15 +50,20 @@ type Replica struct {
 	// Encryption identities and recipients
 	AgeIdentities []age.Identity
 	AgeRecipients []age.Recipient
+
+	// Circuit breaker to prevent cascading failures
+	circuitBreaker *CircuitBreaker
+	syncBackoff    *ExponentialBackoff // exponential backoff for sync failures
 }
 
 func NewReplica(db *DB) *Replica {
 	r := &Replica{
-		db:     db,
-		cancel: func() {},
-
+		db:             db,
+		cancel:         func() {},
 		SyncInterval:   DefaultSyncInterval,
 		MonitorEnabled: true,
+		circuitBreaker: NewCircuitBreaker(),
+		syncBackoff:    NewExponentialBackoff(DefaultSyncInterval),
 	}
 
 	return r
@@ -68,6 +73,11 @@ func NewReplicaWithClient(db *DB, client ReplicaClient) *Replica {
 	r := NewReplica(db)
 	r.Client = client
 	return r
+}
+
+// SyncBackoff returns the exponential backoff for sync failures.
+func (r *Replica) SyncBackoff() *ExponentialBackoff {
+	return r.syncBackoff
 }
 
 // Logger returns the DB sub-logger for this replica.
@@ -124,11 +134,15 @@ func (r *Replica) Stop(hard bool) (err error) {
 // Sync copies new WAL frames from the shadow WAL to the replica client.
 func (r *Replica) Sync(ctx context.Context) (err error) {
 	// Clear last position if if an error occurs during sync.
+	// Also record backoff on failures and successes.
 	defer func() {
 		if err != nil {
 			r.mu.Lock()
 			r.pos = ltx.Pos{}
 			r.mu.Unlock()
+			r.syncBackoff.RecordFailure()
+		} else {
+			r.syncBackoff.RecordSuccess()
 		}
 	}()
 
@@ -328,14 +342,24 @@ func (r *Replica) monitor(ctx context.Context) {
 		// Fetch new notify channel before replicating data.
 		notify = r.db.Notify()
 
+		// Check circuit breaker before attempting sync
+		if r.circuitBreaker.IsOpen() {
+			r.Logger().Warn("circuit breaker open, skipping sync")
+			continue
+		}
+
 		// Synchronize the shadow wal into the replication directory.
 		if err := r.Sync(ctx); err != nil {
 			// Don't log context cancellation errors during shutdown
 			if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 				r.Logger().Error("monitor error", "error", err)
+				r.circuitBreaker.RecordFailure()
 			}
 			continue
 		}
+
+		// Success - reset circuit breaker
+		r.circuitBreaker.RecordSuccess()
 	}
 }
 
