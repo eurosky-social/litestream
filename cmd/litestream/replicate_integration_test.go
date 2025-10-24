@@ -11,8 +11,6 @@ import (
 	"time"
 
 	main "github.com/benbjohnson/litestream/cmd/litestream"
-	"github.com/prometheus/client_golang/prometheus"
-	dto "github.com/prometheus/client_model/go"
 	_ "modernc.org/sqlite"
 )
 
@@ -195,19 +193,6 @@ func writeTestData(dbPath, data string) error {
 	}
 
 	return nil
-}
-
-// getCounterVecValue extracts the value of a CounterVec for specific label values.
-func getCounterVecValue(counterVec *prometheus.CounterVec, labelValues ...string) (float64, error) {
-	counter, err := counterVec.GetMetricWithLabelValues(labelValues...)
-	if err != nil {
-		return 0, err
-	}
-	metric := &dto.Metric{}
-	if err := counter.Write(metric); err != nil {
-		return 0, err
-	}
-	return metric.GetCounter().GetValue(), nil
 }
 
 // assertReplicaFilesExist verifies that replica files exist for the given database name.

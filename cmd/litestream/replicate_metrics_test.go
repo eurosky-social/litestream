@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	"github.com/prometheus/client_golang/prometheus"
-	dto "github.com/prometheus/client_model/go"
 )
 
 // TestMetricsDoNotHaveDirectoryLabel ensures metrics don't use high-cardinality directory labels.
@@ -96,19 +95,6 @@ func TestMetricsCollectWithoutLabels(t *testing.T) {
 
 		t.Logf("Collected %d metric(s) from databasesAddedCounter", count)
 	})
-}
-
-// Helper to extract CounterVec value for specific label values.
-func getCounterVecValue(counterVec *prometheus.CounterVec, labelValues ...string) (float64, error) {
-	counter, err := counterVec.GetMetricWithLabelValues(labelValues...)
-	if err != nil {
-		return 0, err
-	}
-	metric := &dto.Metric{}
-	if err := counter.Write(metric); err != nil {
-		return 0, err
-	}
-	return metric.GetCounter().GetValue(), nil
 }
 
 // TestDatabaseOperationErrors_Creation verifies that database creation errors increment operation error counter with "create" label.
