@@ -576,14 +576,20 @@ func addJitter(interval time.Duration, jitter float64) time.Duration {
 
 // binaryJitter generates a deterministic jitter value using van der Corput sequence in base 2.
 // Returns a value in [0, 1] that spreads databases evenly across the scan interval.
-// Sequence: 0.5, 0.75, 0.25, 0.875, 0.125, 0.625, 0.375, 0.9375, ...
-// Algorithm: Reverse binary representation and interpret as fractional binary.
+// Actual sequence: 0.5, 0.25, 0.75, 0.125, 0.625, 0.375, 0.875, 0.0625, ...
+// Algorithm: Reverse binary representation of (index+1) and interpret as fractional binary.
+// Why index+1? van der Corput sequence starts at n=1, so index 0 maps to n=1.
 func binaryJitter(index int) float64 {
+	if index < 0 {
+		return 0.0 // Defensive: prevent infinite loop
+	}
+
 	result := 0.0
 	denominator := 2.0
-	n := index + 1
+	n := index + 1 // van der Corput is 1-indexed
 
 	// Extract bits from LSB to MSB and place them after decimal point
+	// Example: n=5 (101₂) → 0.101₂ = 1/2 + 0/4 + 1/8 = 0.625
 	for n > 0 {
 		if n&1 == 1 {
 			result += 1.0 / denominator

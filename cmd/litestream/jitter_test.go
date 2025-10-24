@@ -7,66 +7,26 @@ import (
 
 // TestBinaryJitter tests the van der Corput sequence jitter function.
 func TestBinaryJitter(t *testing.T) {
-	t.Run("FirstDatabaseAt50Percent", func(t *testing.T) {
-		// Index 0 should map to 0.5 (50%)
-		result := binaryJitter(0)
-		expected := 0.5
+	tests := []struct {
+		index    int
+		expected float64
+	}{
+		{0, 0.5},     // 1 → 0.1
+		{1, 0.25},    // 10 → 0.01
+		{2, 0.75},    // 11 → 0.11
+		{3, 0.125},   // 100 → 0.001
+		{4, 0.625},   // 101 → 0.101
+		{5, 0.375},   // 110 → 0.011
+		{6, 0.875},   // 111 → 0.111
+		{7, 0.0625},  // 1000 → 0.0001
+	}
 
-		if result != expected {
-			t.Errorf("binaryJitter(0) = %f, want %f", result, expected)
+	for _, tt := range tests {
+		result := binaryJitter(tt.index)
+		if result != tt.expected {
+			t.Errorf("binaryJitter(%d) = %f, want %f", tt.index, result, tt.expected)
 		}
-	})
-
-	t.Run("SecondDatabaseAt25Percent", func(t *testing.T) {
-		// Index 1 should map to 0.25 (van der Corput)
-		result := binaryJitter(1)
-		expected := 0.25
-
-		if result != expected {
-			t.Errorf("binaryJitter(1) = %f, want %f", result, expected)
-		}
-	})
-
-	t.Run("ThirdDatabaseAt75Percent", func(t *testing.T) {
-		// Index 2 should map to 0.75
-		result := binaryJitter(2)
-		expected := 0.75
-
-		if result != expected {
-			t.Errorf("binaryJitter(2) = %f, want %f", result, expected)
-		}
-	})
-
-	t.Run("FourthDatabaseAt125Percent", func(t *testing.T) {
-		// Index 3 should map to 0.125 (1/8)
-		result := binaryJitter(3)
-		expected := 0.125
-
-		if result != expected {
-			t.Errorf("binaryJitter(3) = %f, want %f", result, expected)
-		}
-	})
-
-	t.Run("VanDerCorputSequence", func(t *testing.T) {
-		// Test first 8 values of van der Corput sequence (base 2)
-		expected := []float64{
-			0.5,     // 0: 1 → 0.1
-			0.25,    // 1: 10 → 0.01
-			0.75,    // 2: 11 → 0.11
-			0.125,   // 3: 100 → 0.001
-			0.625,   // 4: 101 → 0.101
-			0.375,   // 5: 110 → 0.011
-			0.875,   // 6: 111 → 0.111
-			0.0625,  // 7: 1000 → 0.0001
-		}
-
-		for i, exp := range expected {
-			result := binaryJitter(i)
-			if result != exp {
-				t.Errorf("binaryJitter(%d) = %f, want %f", i, result, exp)
-			}
-		}
-	})
+	}
 
 	t.Run("AllValuesInRange", func(t *testing.T) {
 		// Test that all values are in [0, 1] range
