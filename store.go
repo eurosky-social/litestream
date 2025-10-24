@@ -127,6 +127,29 @@ func (s *Store) DBs() []*DB {
 	return slices.Clone(s.dbs)
 }
 
+// AddDB adds a database to the store and starts monitoring it.
+func (s *Store) AddDB(db *DB) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.dbs = append(s.dbs, db)
+}
+
+// RemoveDB removes a database from the store by path.
+// Returns true if the database was found and removed, false otherwise.
+func (s *Store) RemoveDB(path string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for i, db := range s.dbs {
+		if db.Path() == path {
+			// Remove from slice
+			s.dbs = append(s.dbs[:i], s.dbs[i+1:]...)
+			return true
+		}
+	}
+	return false
+}
+
 // SnapshotLevel returns a pseudo compaction level based on snapshot settings.
 func (s *Store) SnapshotLevel() *CompactionLevel {
 	return &CompactionLevel{
