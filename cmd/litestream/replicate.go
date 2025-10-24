@@ -251,8 +251,10 @@ func (c *ReplicateCommand) Run(ctx context.Context) (err error) {
 		}
 
 		slog.Info("serving metrics on", "url", fmt.Sprintf("http://%s/metrics", hostport))
+		slog.Info("serving health endpoint on", "url", fmt.Sprintf("http://%s/health", hostport))
 		go func() {
 			http.Handle("/metrics", promhttp.Handler())
+			http.Handle("/health", createHealthHandler(c, fdProvider))
 			if err := http.ListenAndServe(c.Config.Addr, nil); err != nil {
 				slog.Error("cannot start metrics server", "error", err)
 			}
