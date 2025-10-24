@@ -1,0 +1,20 @@
+unleash:
+  # Only test our changes in db.go
+  files:
+    - db.go
+  # Exclude test files
+  exclude-files:
+    - ".*_test\\.go"
+  # Test timeout
+  test-timeout: 60s
+  # Coverage threshold
+  threshold-efficacy: 0
+  threshold-mutant-coverage: 0
+  # Enable all mutators
+  mutators:
+    - conditionals_boundary
+    - conditionals_negation
+    - increment_decrement
+    - invert_negatives
+    - arithmetic_base
+    - remove_self_assignments
