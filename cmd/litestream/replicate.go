@@ -330,10 +330,10 @@ func (c *ReplicateCommand) checkForNewDatabases(ctx context.Context) {
 
 		// Find all databases in directory
 		foundPaths, err := FindSQLiteDatabases(dirPath, dbConfig.Pattern, dbConfig.Recursive, dbConfig.FollowSymlinks)
-		directoryScanDurationHistogram.WithLabelValues(dirPath).Observe(time.Since(scanStart).Seconds())
+		directoryScanDurationHistogram.Observe(time.Since(scanStart).Seconds())
 
 		if err != nil {
-			directoryScanErrorsCounter.WithLabelValues(dirPath).Inc()
+			directoryScanErrorsCounter.Inc()
 			slog.Error("failed to scan directory for new databases", "directory", dirPath, "error", err)
 			continue
 		}
@@ -365,7 +365,7 @@ func (c *ReplicateCommand) checkForNewDatabases(ctx context.Context) {
 
 			// Check if we've hit the maximum database limit
 			if maxDatabases > 0 && (existingCount+addedCount) >= maxDatabases {
-				databasesSkippedCounter.WithLabelValues(dirPath, "max_limit").Inc()
+				databasesSkippedCounter.WithLabelValues("max_limit").Inc()
 				slog.Warn("skipping database due to max-databases limit",
 					"path", dbPath,
 					"directory", dirPath,
@@ -386,7 +386,7 @@ func (c *ReplicateCommand) checkForNewDatabases(ctx context.Context) {
 					// Check if adding this database would exceed 90% of the limit
 					neededFDs := currentFDs + FDsPerDatabase
 					if uint64(neededFDs) > (fdLimit * 9 / 10) {
-						databasesSkippedCounter.WithLabelValues(dirPath, "fd_limit").Inc()
+						databasesSkippedCounter.WithLabelValues("fd_limit").Inc()
 						slog.Warn("skipping database due to file descriptor limit",
 							"path", dbPath,
 							"current_fds", currentFDs,
@@ -427,7 +427,7 @@ func (c *ReplicateCommand) checkForNewDatabases(ctx context.Context) {
 
 			// Update counters and metrics
 			addedCount++
-			databasesAddedCounter.WithLabelValues(dirPath).Inc()
+			databasesAddedCounter.Inc()
 			monitoredDatabasesGauge.Set(float64(len(c.Store.DBs())))
 
 			slog.Info("detected and started replicating new database", "path", dbPath)
@@ -465,7 +465,7 @@ func (c *ReplicateCommand) checkForNewDatabases(ctx context.Context) {
 			// Remove from store
 			if c.Store.RemoveDB(dbPath) {
 				// Update metrics
-				databasesRemovedCounter.WithLabelValues(dirPath).Inc()
+				databasesRemovedCounter.Inc()
 				monitoredDatabasesGauge.Set(float64(len(c.Store.DBs())))
 				slog.Info("stopped replicating deleted database", "path", dbPath)
 			}
@@ -523,31 +523,31 @@ var (
 		Help: "Current number of databases being replicated",
 	})
 
-	databasesAddedCounter = promauto.NewCounterVec(prometheus.CounterOpts{
+	databasesAddedCounter = promauto.NewCounter(prometheus.CounterOpts{
 		Name: "litestream_databases_added_total",
 		Help: "Total number of databases dynamically added at runtime",
-	}, []string{"directory"})
+	})
 
-	directoryScanErrorsCounter = promauto.NewCounterVec(prometheus.CounterOpts{
+	directoryScanErrorsCounter = promauto.NewCounter(prometheus.CounterOpts{
 		Name: "litestream_directory_scan_errors_total",
 		Help: "Total number of errors encountered while scanning directories",
-	}, []string{"directory"})
+	})
 
-	directoryScanDurationHistogram = promauto.NewHistogramVec(prometheus.HistogramOpts{
+	directoryScanDurationHistogram = promauto.NewHistogram(prometheus.HistogramOpts{
 		Name:    "litestream_directory_scan_duration_seconds",
 		Help:    "Time spent scanning directories for new databases",
 		Buckets: prometheus.DefBuckets,
-	}, []string{"directory"})
+	})
 
 	databasesSkippedCounter = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "litestream_databases_skipped_total",
 		Help: "Total number of databases skipped due to limits or errors",
-	}, []string{"directory", "reason"})
+	}, []string{"reason"})
 
-	databasesRemovedCounter = promauto.NewCounterVec(prometheus.CounterOpts{
+	databasesRemovedCounter = promauto.NewCounter(prometheus.CounterOpts{
 		Name: "litestream_databases_removed_total",
 		Help: "Total number of databases removed after deletion detection",
-	}, []string{"directory"})
+	})
 )
 
 // addJitter adds random jitter to a duration to spread operations over time.
