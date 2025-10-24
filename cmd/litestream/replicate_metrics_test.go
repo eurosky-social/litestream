@@ -106,3 +106,38 @@ func getCounterValue(counter prometheus.Counter) (float64, error) {
 	}
 	return metric.GetCounter().GetValue(), nil
 }
+
+// Helper to extract CounterVec value for specific label values.
+func getCounterVecValue(counterVec *prometheus.CounterVec, labelValues ...string) (float64, error) {
+	counter, err := counterVec.GetMetricWithLabelValues(labelValues...)
+	if err != nil {
+		return 0, err
+	}
+	metric := &dto.Metric{}
+	if err := counter.Write(metric); err != nil {
+		return 0, err
+	}
+	return metric.GetCounter().GetValue(), nil
+}
+
+// TestDatabaseOperationErrors_Creation verifies that database creation errors increment operation error counter with "create" label.
+func TestDatabaseOperationErrors_Creation(t *testing.T) {
+	// Arrange
+	beforeValue, err := getCounterVecValue(databaseOperationErrorsCounter, "create")
+	if err != nil {
+		t.Fatalf("Failed to get initial counter value: %v", err)
+	}
+
+	// Act
+	databaseOperationErrorsCounter.WithLabelValues("create").Inc()
+
+	// Assert
+	afterValue, err := getCounterVecValue(databaseOperationErrorsCounter, "create")
+	if err != nil {
+		t.Fatalf("Failed to get counter value after increment: %v", err)
+	}
+
+	if afterValue != beforeValue+1 {
+		t.Errorf("Expected creation error counter to increment by 1, got %f -> %f", beforeValue, afterValue)
+	}
+}
