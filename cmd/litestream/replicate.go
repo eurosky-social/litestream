@@ -550,6 +550,11 @@ var (
 		Name: "litestream_databases_removed_total",
 		Help: "Total number of databases removed after deletion detection",
 	})
+
+	databaseOperationErrorsCounter = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "litestream_database_operation_errors_total",
+		Help: "Total number of database operation errors by operation type",
+	}, []string{"operation"})
 )
 
 // addJitter adds random jitter to a duration to spread operations over time.
