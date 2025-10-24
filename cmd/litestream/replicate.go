@@ -557,6 +557,11 @@ var (
 	}, []string{"operation"})
 )
 
+// GetDatabaseOperationErrorsCounter returns the database operation errors counter for testing.
+func GetDatabaseOperationErrorsCounter() *prometheus.CounterVec {
+	return databaseOperationErrorsCounter
+}
+
 // addJitter adds random jitter to a duration to spread operations over time.
 // The jitter parameter specifies the percentage of jitter (e.g., 0.5 for ±50%).
 // Returns a random duration between (interval * (1 - jitter)) and (interval * (1 + jitter)).

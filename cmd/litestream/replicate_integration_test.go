@@ -11,6 +11,8 @@ import (
 	"time"
 
 	main "github.com/benbjohnson/litestream/cmd/litestream"
+	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 	_ "modernc.org/sqlite"
 )
 
@@ -195,6 +197,19 @@ func writeTestData(dbPath, data string) error {
 	return nil
 }
 
+// getCounterVecValue extracts the value of a CounterVec for specific label values.
+func getCounterVecValue(counterVec *prometheus.CounterVec, labelValues ...string) (float64, error) {
+	counter, err := counterVec.GetMetricWithLabelValues(labelValues...)
+	if err != nil {
+		return 0, err
+	}
+	metric := &dto.Metric{}
+	if err := counter.Write(metric); err != nil {
+		return 0, err
+	}
+	return metric.GetCounter().GetValue(), nil
+}
+
 // assertReplicaFilesExist verifies that replica files exist for the given database name.
 // Litestream file replicas create structure: <replicaDir>/<db-name>/ltx/<level>/<file>.ltx
 func assertReplicaFilesExist(t *testing.T, replicaDir, dbName string) {
@@ -367,6 +382,103 @@ func TestReplicateCommand_DeletionDetection(t *testing.T) {
 	case err := <-errCh:
 		if err != nil && err != context.Canceled {
 			t.Logf("ReplicateCommand stopped with error: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timeout waiting for ReplicateCommand to stop")
+	}
+
+	if err := cmd.Close(context.Background()); err != nil {
+		t.Logf("error closing ReplicateCommand: %v", err)
+	}
+}
+
+// TestReplicateCommand_DatabaseCreationErrorMetric tests that database creation errors
+// during runtime discovery increment the operation errors counter with "create" label.
+//
+// This test verifies that when NewDBFromConfig fails (e.g., due to missing replica config),
+// the databaseOperationErrorsCounter is incremented properly.
+func TestReplicateCommand_DatabaseCreationErrorMetric(t *testing.T) {
+	// ARRANGE - Setup environment that will cause database creation to fail
+
+	tmpDir := t.TempDir()
+	dbDir := filepath.Join(tmpDir, "databases")
+
+	if err := os.MkdirAll(dbDir, 0755); err != nil {
+		t.Fatalf("failed to create database directory: %v", err)
+	}
+
+	// Create a config WITHOUT replica specification - this will cause NewDBFromConfig to fail
+	configContent := fmt.Sprintf(`
+dbs:
+  - directory: %s
+    pattern: "*.db"
+    scan-interval: 500ms
+`, dbDir)
+
+	configPath := filepath.Join(tmpDir, "litestream.yml")
+	if err := os.WriteFile(configPath, []byte(configContent), 0644); err != nil {
+		t.Fatalf("failed to write config file: %v", err)
+	}
+
+	// Get initial counter value before starting the service
+	initialValue, err := getCounterVecValue(main.GetDatabaseOperationErrorsCounter(), "create")
+	if err != nil {
+		t.Fatalf("Failed to get initial counter value: %v", err)
+	}
+
+	cmd := main.NewReplicateCommand()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	if err := cmd.ParseFlags(ctx, []string{"-config", configPath}); err != nil {
+		t.Fatalf("failed to parse flags: %v", err)
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		// Expect Run to complete (not crash) even with config errors
+		if err := cmd.Run(ctx); err != nil {
+			errCh <- fmt.Errorf("ReplicateCommand.Run failed: %w", err)
+			return
+		}
+		errCh <- nil
+	}()
+
+	// Wait for service to initialize
+	time.Sleep(500 * time.Millisecond)
+
+	// ACT - Create a database file that will trigger discovery, but creation will fail
+
+	dbPath := filepath.Join(dbDir, "test.db")
+	t.Logf("Creating database that will fail during config: %s", dbPath)
+
+	if err := createSQLiteDatabase(dbPath); err != nil {
+		t.Fatalf("failed to create SQLite database: %v", err)
+	}
+
+	// Wait for file system detection and failed database creation attempt
+	time.Sleep(2 * time.Second)
+
+	// ASSERT - Verify error counter was incremented
+
+	afterValue, err := getCounterVecValue(main.GetDatabaseOperationErrorsCounter(), "create")
+	if err != nil {
+		t.Fatalf("Failed to get counter value after error: %v", err)
+	}
+
+	if afterValue != initialValue+1 {
+		t.Errorf("Expected database creation error counter to increment by 1, got %f -> %f", initialValue, afterValue)
+	}
+
+	t.Logf("SUCCESS: Database creation error was tracked (counter: %f -> %f)", initialValue, afterValue)
+
+	// Cleanup
+	cancel()
+
+	select {
+	case err := <-errCh:
+		if err != nil && err != context.Canceled {
+			t.Logf("ReplicateCommand stopped: %v", err)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("timeout waiting for ReplicateCommand to stop")
