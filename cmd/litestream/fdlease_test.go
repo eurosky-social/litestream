@@ -7,57 +7,32 @@ import (
 
 // TestFDLease tests the file descriptor lease/reservation system.
 func TestFDLease(t *testing.T) {
-	t.Run("AcquireReturnsToken", func(t *testing.T) {
-		// Arrange
-		lease := NewFDLease(1000) // Support 1000 FDs
-
-		// Act
-		token, err := lease.Acquire()
-
-		// Assert
-		if err != nil {
-			t.Fatalf("Acquire() failed: %v", err)
-		}
-		if token == "" {
-			t.Error("Acquire() returned empty token")
-		}
-	})
-
-	t.Run("CommitIncreasesActiveCount", func(t *testing.T) {
-		// Arrange
+	t.Run("BasicLifecycle", func(t *testing.T) {
 		lease := NewFDLease(1000)
-		token, _ := lease.Acquire()
 
-		// Act
-		err := lease.Commit(token)
+		// Acquire
+		token, err := lease.Acquire()
+		if err != nil || token == "" {
+			t.Fatalf("Acquire() failed: err=%v, token=%s", err, token)
+		}
 
-		// Assert
-		if err != nil {
+		// Commit
+		if err := lease.Commit(token); err != nil {
 			t.Fatalf("Commit() failed: %v", err)
 		}
-
 		stats := lease.Stats()
-		if stats.ActiveDBs != 1 {
-			t.Errorf("Expected 1 active DB after commit, got %d", stats.ActiveDBs)
+		if stats.ActiveDBs != 1 || stats.PendingLeases != 0 {
+			t.Errorf("After commit: active=%d, pending=%d, want active=1, pending=0",
+				stats.ActiveDBs, stats.PendingLeases)
 		}
-		if stats.PendingLeases != 0 {
-			t.Errorf("Expected 0 pending leases after commit, got %d", stats.PendingLeases)
+
+		// Release
+		if err := lease.Release(token); err != nil {
+			t.Fatalf("Release() failed: %v", err)
 		}
-	})
-
-	t.Run("ReleaseDecreasesActiveCount", func(t *testing.T) {
-		// Arrange
-		lease := NewFDLease(1000)
-		token, _ := lease.Acquire()
-		lease.Commit(token)
-
-		// Act
-		lease.Release(token)
-
-		// Assert
-		stats := lease.Stats()
+		stats = lease.Stats()
 		if stats.ActiveDBs != 0 {
-			t.Errorf("Expected 0 active DBs after release, got %d", stats.ActiveDBs)
+			t.Errorf("After release: active=%d, want 0", stats.ActiveDBs)
 		}
 	})
 
@@ -104,49 +79,46 @@ func TestFDLease(t *testing.T) {
 		lease.Commit(token2)
 	})
 
-	t.Run("CommitFailsForExpiredToken", func(t *testing.T) {
-		// Arrange: Lease with 100ms expiry
-		lease := NewFDLeaseWithExpiry(1000, 100*time.Millisecond)
-		token, _ := lease.Acquire()
-
-		// Wait for expiration
-		time.Sleep(150 * time.Millisecond)
-
-		// Force cleanup
-		lease.CleanupExpired()
-
-		// Act
-		err := lease.Commit(token)
-
-		// Assert
-		if err == nil {
-			t.Fatal("Expected Commit() to fail for expired token")
+	t.Run("InvalidOperations", func(t *testing.T) {
+		tests := []struct {
+			name  string
+			setup func() (lease *FDLease, token string)
+			op    func(*FDLease, string) error
+		}{
+			{
+				name: "CommitInvalidToken",
+				setup: func() (*FDLease, string) {
+					return NewFDLease(1000), "fake-token-12345"
+				},
+				op: func(l *FDLease, t string) error { return l.Commit(t) },
+			},
+			{
+				name: "CommitExpiredToken",
+				setup: func() (*FDLease, string) {
+					lease := NewFDLeaseWithExpiry(1000, 100*time.Millisecond)
+					token, _ := lease.Acquire()
+					time.Sleep(150 * time.Millisecond)
+					lease.CleanupExpired()
+					return lease, token
+				},
+				op: func(l *FDLease, t string) error { return l.Commit(t) },
+			},
+			{
+				name: "ReleaseInvalidToken",
+				setup: func() (*FDLease, string) {
+					return NewFDLease(1000), "fake-token-12345"
+				},
+				op: func(l *FDLease, t string) error { return l.Release(t) },
+			},
 		}
-	})
 
-	t.Run("CommitFailsForInvalidToken", func(t *testing.T) {
-		// Arrange
-		lease := NewFDLease(1000)
-
-		// Act: Try to commit token that was never acquired
-		err := lease.Commit("fake-token-12345")
-
-		// Assert
-		if err == nil {
-			t.Fatal("Expected Commit() to fail for invalid token")
-		}
-	})
-
-	t.Run("ReleaseFailsForInvalidToken", func(t *testing.T) {
-		// Arrange
-		lease := NewFDLease(1000)
-
-		// Act
-		err := lease.Release("fake-token-12345")
-
-		// Assert
-		if err == nil {
-			t.Fatal("Expected Release() to fail for invalid token")
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				lease, token := tt.setup()
+				if err := tt.op(lease, token); err == nil {
+					t.Fatalf("%s should fail but succeeded", tt.name)
+				}
+			})
 		}
 	})
 
