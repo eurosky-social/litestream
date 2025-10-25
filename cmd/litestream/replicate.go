@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -357,8 +358,13 @@ func (c *ReplicateCommand) checkForNewDatabases(ctx context.Context) {
 			dbPath := db.Path()
 			existingPaths[dbPath] = true
 			// Count databases from this directory
-			if dbConfig.Directory != "" && filepath.Dir(dbPath) == dirPath {
-				existingCount++
+			// Use filepath.Rel to properly check if DB is under watched directory
+			// This handles both recursive (nested subdirectories) and non-recursive cases
+			if dbConfig.Directory != "" {
+				relPath, err := filepath.Rel(dirPath, dbPath)
+				if err == nil && !strings.HasPrefix(relPath, "..") {
+					existingCount++
+				}
 			}
 		}
 
