@@ -560,7 +560,7 @@ func NewDBsFromDirectoryConfig(dbc *DBConfig) ([]*litestream.DB, error) {
 	var dbs []*litestream.DB
 	for _, dbPath := range paths {
 		// Use CopyDBConfigWithReplicaPath to properly set replica paths
-		dbConfig := CopyDBConfigWithReplicaPath(dbc, dbPath)
+		dbConfig := CopyDBConfigWithReplicaPath(dbc, dbPath, dbc.Directory)
 
 		db, err := NewDBFromConfig(dbConfig)
 		if err != nil {
@@ -588,7 +588,8 @@ func FindSQLiteDatabases(dir, pattern string, recursive, followSymlinks bool) ([
 
 	var paths []string
 
-	walkFn := func(path string, info os.FileInfo, err error) error {
+	var walkFn filepath.WalkFunc
+	walkFn = func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			return err
 		}
