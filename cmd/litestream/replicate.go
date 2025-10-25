@@ -408,7 +408,8 @@ func (c *ReplicateCommand) checkForNewDatabases(ctx context.Context) {
 			}
 
 			// Create config copy with database-specific replica path
-			dbConfigCopy := CopyDBConfigWithReplicaPath(dbConfig, dbPath)
+			// Pass dirPath to ensure unique paths for nested databases with same filename
+			dbConfigCopy := CopyDBConfigWithReplicaPath(dbConfig, dbPath, dirPath)
 
 			// Acquire FD slot reservation token
 			token, err := c.fdLease.Acquire()

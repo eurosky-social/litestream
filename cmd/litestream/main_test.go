@@ -1226,7 +1226,8 @@ func TestCopyDBConfigWithReplicaPath(t *testing.T) {
 		}
 
 		dbPath := "/watch/dir/mydb.db"
-		copied := main.CopyDBConfigWithReplicaPath(original, dbPath)
+		watchedDir := "/watch/dir"
+		copied := main.CopyDBConfigWithReplicaPath(original, dbPath, watchedDir)
 
 		if got, want := copied.Path, dbPath; got != want {
 			t.Fatalf("Path=%q, want %q", got, want)
@@ -1234,7 +1235,7 @@ func TestCopyDBConfigWithReplicaPath(t *testing.T) {
 			t.Fatalf("Directory=%q, want %q (should be cleared)", got, want)
 		} else if copied.Replica == nil {
 			t.Fatal("expected Replica to be copied")
-		} else if got, want := copied.Replica.Path, filepath.Join("/replicas", "mydb.db"); got != want {
+		} else if got, want := copied.Replica.Path, filepath.Join("/replicas", "mydb"); got != want {
 			t.Fatalf("Replica.Path=%q, want %q", got, want)
 		}
 	})
@@ -1249,11 +1250,12 @@ func TestCopyDBConfigWithReplicaPath(t *testing.T) {
 		}
 
 		dbPath := "/watch/dir/mydb.db"
-		copied := main.CopyDBConfigWithReplicaPath(original, dbPath)
+		watchedDir := "/watch/dir"
+		copied := main.CopyDBConfigWithReplicaPath(original, dbPath, watchedDir)
 
 		if copied.Replica == nil {
 			t.Fatal("expected Replica to be copied")
-		} else if got, want := copied.Replica.URL, "s3://bucket/path/mydb.db"; got != want {
+		} else if got, want := copied.Replica.URL, "s3://bucket/path/mydb"; got != want {
 			t.Fatalf("Replica.URL=%q, want %q", got, want)
 		}
 	})
@@ -1265,7 +1267,8 @@ func TestCopyDBConfigWithReplicaPath(t *testing.T) {
 		}
 
 		dbPath := "/watch/dir/mydb.db"
-		copied := main.CopyDBConfigWithReplicaPath(original, dbPath)
+		watchedDir := "/watch/dir"
+		copied := main.CopyDBConfigWithReplicaPath(original, dbPath, watchedDir)
 
 		if got, want := copied.Path, dbPath; got != want {
 			t.Fatalf("Path=%q, want %q", got, want)
@@ -1291,7 +1294,8 @@ func TestCopyDBConfigWithReplicaPath(t *testing.T) {
 		}
 
 		dbPath := "/watch/dir/mydb.db"
-		copied := main.CopyDBConfigWithReplicaPath(original, dbPath)
+		watchedDir := "/watch/dir"
+		copied := main.CopyDBConfigWithReplicaPath(original, dbPath, watchedDir)
 
 		if copied.MonitorInterval == nil {
 			t.Fatal("expected MonitorInterval to be preserved")
@@ -1309,6 +1313,44 @@ func TestCopyDBConfigWithReplicaPath(t *testing.T) {
 			t.Fatal("expected MaxCheckpointPageN to be preserved")
 		} else if got, want := *copied.MaxCheckpointPageN, maxPages; got != want {
 			t.Fatalf("MaxCheckpointPageN=%v, want %v", got, want)
+		}
+	})
+
+	t.Run("NestedDatabasesDoNotCollide", func(t *testing.T) {
+		original := &main.DBConfig{
+			Directory: "/watch",
+			Replica: &main.ReplicaConfig{
+				Type: "file",
+				Path: "/replicas",
+			},
+		}
+
+		// Two databases with same filename in different subdirectories
+		dbPath1 := "/watch/tenants/acme/data.db"
+		dbPath2 := "/watch/tenants/zen/data.db"
+		watchedDir := "/watch"
+
+		copied1 := main.CopyDBConfigWithReplicaPath(original, dbPath1, watchedDir)
+		copied2 := main.CopyDBConfigWithReplicaPath(original, dbPath2, watchedDir)
+
+		// They should have different replica paths
+		if copied1.Replica == nil || copied2.Replica == nil {
+			t.Fatal("expected replicas to be copied")
+		}
+
+		if copied1.Replica.Path == copied2.Replica.Path {
+			t.Fatalf("nested databases should not collide: both have path %q", copied1.Replica.Path)
+		}
+
+		// Paths should include relative directory structure
+		expectedPath1 := filepath.Join("/replicas", "tenants/acme/data")
+		expectedPath2 := filepath.Join("/replicas", "tenants/zen/data")
+
+		if got, want := copied1.Replica.Path, expectedPath1; got != want {
+			t.Fatalf("Replica.Path=%q, want %q", got, want)
+		}
+		if got, want := copied2.Replica.Path, expectedPath2; got != want {
+			t.Fatalf("Replica.Path=%q, want %q", got, want)
 		}
 	})
 }

@@ -593,23 +593,43 @@ func FindSQLiteDatabases(dir, pattern string, recursive, followSymlinks bool) ([
 			return err
 		}
 
-		// Skip symlinks unless explicitly allowed
+		// Handle symlinks
 		if info.Mode()&os.ModeSymlink != 0 {
 			if !followSymlinks {
 				slog.Debug("skipping symlink", "path", path)
 				return nil
 			}
-			// If following symlinks, verify the target is still within the intended directory
+			// If following symlinks, resolve and validate the target
 			realPath, err := filepath.EvalSymlinks(path)
 			if err != nil {
 				slog.Warn("failed to resolve symlink", "path", path, "error", err)
 				return nil
 			}
-			if !strings.HasPrefix(realPath, realDir) {
+			// Use filepath.Rel to properly check if realPath is under realDir
+			// This prevents directory traversal: /var/data/app2 won't pass when watching /var/data/app
+			relPath, err := filepath.Rel(realDir, realPath)
+			if err != nil || strings.HasPrefix(relPath, "..") {
 				slog.Warn("skipping symlink outside directory", "path", path, "target", realPath)
-				// Skip just this file, not the whole directory
 				return nil
 			}
+
+			// Check if the symlink target is a directory
+			targetInfo, err := os.Stat(realPath)
+			if err != nil {
+				slog.Warn("failed to stat symlink target", "path", path, "target", realPath, "error", err)
+				return nil
+			}
+
+			// If it's a directory symlink, recursively walk it
+			if targetInfo.IsDir() {
+				if err := filepath.Walk(realPath, walkFn); err != nil {
+					slog.Warn("error walking symlinked directory", "target", realPath, "error", err)
+				}
+				return nil
+			}
+
+			// For file symlinks, continue to validation below
+			info = targetInfo
 		}
 
 		// Skip directories
@@ -683,24 +703,38 @@ func IsSQLiteDatabase(path string) (bool, error) {
 
 // CopyDBConfigWithReplicaPath creates a copy of a DBConfig with a specific database path.
 // This is used for dynamic discovery to create individual DB instances from a directory config.
-// It modifies the replica path to include the database filename as a subdirectory.
-func CopyDBConfigWithReplicaPath(dbc *DBConfig, dbPath string) *DBConfig {
-	dbName := filepath.Base(dbPath)
+// It modifies the replica path to include a unique relative path to prevent collisions
+// when nested databases share the same filename.
+func CopyDBConfigWithReplicaPath(dbc *DBConfig, dbPath string, watchedDir string) *DBConfig {
+	// Build relative path from watched directory to create a unique suffix
+	// e.g., for /watch/tenants/acme/data.db, use "tenants/acme/data"
+	// This prevents collisions where /watch/acme/data.db and /watch/zen/data.db both use just "data"
+	var relPath string
+	if watchedDir != "" {
+		if rel, err := filepath.Rel(watchedDir, dbPath); err == nil {
+			// Remove .db extension to use as path suffix
+			relPath = strings.TrimSuffix(rel, filepath.Ext(rel))
+		}
+	}
+	// Fallback to just filename if relative path fails
+	if relPath == "" {
+		relPath = strings.TrimSuffix(filepath.Base(dbPath), filepath.Ext(filepath.Base(dbPath)))
+	}
 
 	// Create a copy of the replica config with modified path
 	var replicaCopy *ReplicaConfig
 	if dbc.Replica != nil {
 		rc := *dbc.Replica // Shallow copy
 
-		// Append database name to replica path/URL
+		// Append unique relative path to replica path/URL to prevent collisions
 		if rc.Path != "" {
-			rc.Path = filepath.Join(rc.Path, dbName)
+			rc.Path = filepath.Join(rc.Path, relPath)
 		}
 		if rc.URL != "" {
-			// Parse URL and append database name to path
+			// Parse URL and append relative path to prevent collisions
 			u, err := url.Parse(rc.URL)
 			if err == nil {
-				u.Path = path.Join(u.Path, dbName)
+				u.Path = path.Join(u.Path, relPath)
 				rc.URL = u.String()
 			}
 		}
@@ -715,14 +749,14 @@ func CopyDBConfigWithReplicaPath(dbc *DBConfig, dbPath string) *DBConfig {
 		for i, r := range dbc.Replicas {
 			rc := *r // Shallow copy
 
-			// Append database name to replica path/URL
+			// Append unique relative path to replica path/URL to prevent collisions
 			if rc.Path != "" {
-				rc.Path = filepath.Join(rc.Path, dbName)
+				rc.Path = filepath.Join(rc.Path, relPath)
 			}
 			if rc.URL != "" {
 				u, err := url.Parse(rc.URL)
 				if err == nil {
-					u.Path = path.Join(u.Path, dbName)
+					u.Path = path.Join(u.Path, relPath)
 					rc.URL = u.String()
 				}
 			}

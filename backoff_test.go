@@ -71,3 +71,65 @@ func TestExponentialBackoff_ResetsOnSuccess(t *testing.T) {
 		t.Fatalf("After success: NextInterval()=%v, want reset to %v", got, want)
 	}
 }
+
+// Test that concurrent access to backoff is thread-safe
+func TestExponentialBackoff_ConcurrentAccess(t *testing.T) {
+	// Arrange
+	backoff := litestream.NewExponentialBackoff(30 * time.Second)
+	const numGoroutines = 100
+	const operationsPerGoroutine = 100
+	done := make(chan bool, numGoroutines)
+
+	// Act - Launch concurrent goroutines performing mixed operations
+	for i := 0; i < numGoroutines; i++ {
+		go func(id int) {
+			for j := 0; j < operationsPerGoroutine; j++ {
+				if j%2 == 0 {
+					backoff.RecordFailure()
+				} else {
+					backoff.RecordSuccess()
+				}
+				// Also read the interval concurrently
+				_ = backoff.NextInterval()
+			}
+			done <- true
+		}(i)
+	}
+
+	// Wait for all goroutines to complete
+	for i := 0; i < numGoroutines; i++ {
+		<-done
+	}
+
+	// Assert - Backoff state should be consistent (not corrupted)
+	// The final interval should be a valid power-of-2 multiple of base or the base itself
+	interval := backoff.NextInterval()
+	baseInterval := 30 * time.Second
+
+	// Verify interval is either base or a valid exponential value
+	if interval < baseInterval {
+		t.Fatalf("Interval %v is less than base interval %v - state corrupted", interval, baseInterval)
+	}
+
+	// Check if interval is a power-of-2 multiple of base (or base itself)
+	if !isValidBackoffInterval(interval, baseInterval) {
+		t.Fatalf("Interval %v is not a valid exponential backoff value from base %v - state corrupted by race condition", interval, baseInterval)
+	}
+}
+
+// Helper function to verify interval is a valid exponential backoff value
+func isValidBackoffInterval(interval, base time.Duration) bool {
+	if interval == base {
+		return true
+	}
+
+	current := base
+	for current < interval {
+		current *= 2
+		if current == interval {
+			return true
+		}
+	}
+
+	return false
+}
