@@ -314,8 +314,9 @@ func (r *Replica) deleteBeforeTXID(ctx context.Context, level int, txID ltx.TXID
 
 // monitor runs in a separate goroutine and continuously replicates the DB.
 func (r *Replica) monitor(ctx context.Context) {
-	ticker := time.NewTicker(r.SyncInterval)
-	defer ticker.Stop()
+	// Use a timer that respects exponential backoff intervals on sync failures
+	timer := time.NewTimer(r.SyncInterval)
+	defer timer.Stop()
 
 	// Continuously check for new data to replicate.
 	ch := make(chan struct{})
@@ -328,7 +329,7 @@ func (r *Replica) monitor(ctx context.Context) {
 			select {
 			case <-ctx.Done():
 				return
-			case <-ticker.C:
+			case <-timer.C:
 			}
 		}
 
@@ -345,6 +346,9 @@ func (r *Replica) monitor(ctx context.Context) {
 		// Check circuit breaker before attempting sync
 		if r.circuitBreaker.IsOpen() {
 			r.Logger().Warn("circuit breaker open, skipping sync")
+			// Apply exponential backoff even when circuit breaker is open
+			nextInterval := r.syncBackoff.NextInterval()
+			timer.Reset(nextInterval)
 			continue
 		}
 
@@ -353,13 +357,20 @@ func (r *Replica) monitor(ctx context.Context) {
 			// Don't log context cancellation errors during shutdown
 			if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 				r.Logger().Error("monitor error", "error", err)
+				r.syncBackoff.RecordFailure()
 				r.circuitBreaker.RecordFailure()
 			}
+			// Apply exponential backoff after failures
+			nextInterval := r.syncBackoff.NextInterval()
+			timer.Reset(nextInterval)
 			continue
 		}
 
-		// Success - reset circuit breaker
+		// Success - reset both exponential backoff and circuit breaker
+		r.syncBackoff.RecordSuccess()
 		r.circuitBreaker.RecordSuccess()
+		// After success, reset to normal sync interval
+		timer.Reset(r.SyncInterval)
 	}
 }
 
