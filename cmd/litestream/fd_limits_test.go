@@ -203,12 +203,15 @@ func TestGetCurrentFDCount(t *testing.T) {
 	t.Logf("Current FD count: %d", count)
 }
 
-// TestCheckAndRaiseFDLimits tests the FD limit raising logic with real system calls.
+// TestCheckAndRaiseFDLimits tests the FD limit raising logic using mock provider.
+// Uses MockFDProvider to avoid mutating host system limits with setrlimit syscalls.
 func TestCheckAndRaiseFDLimits(t *testing.T) {
-	provider := &SystemFDProvider{}
-
 	t.Run("SmallNumberOfDatabases", func(t *testing.T) {
 		// Should succeed for small number
+		provider := &MockFDProvider{
+			SoftLimit: 1024,
+			HardLimit: 4096,
+		}
 		err := checkAndRaiseFDLimits(provider, 10)
 		if err != nil {
 			t.Errorf("checkAndRaiseFDLimits(provider, 10) failed: %v", err)
@@ -217,18 +220,30 @@ func TestCheckAndRaiseFDLimits(t *testing.T) {
 
 	t.Run("ReasonableNumberOfDatabases", func(t *testing.T) {
 		// Should succeed for reasonable number
+		provider := &MockFDProvider{
+			SoftLimit: 1024,
+			HardLimit: 65536,
+		}
 		err := checkAndRaiseFDLimits(provider, 1000)
 		if err != nil {
 			t.Errorf("checkAndRaiseFDLimits(provider, 1000) failed: %v", err)
 		}
+		// Verify SetLimit was called to raise limits
+		if !provider.SetLimitCalled {
+			t.Error("expected SetLimit to be called")
+		}
 	})
 
-	t.Run("VeryLargeNumberMayFail", func(t *testing.T) {
-		// May fail if hard limit is too low
-		err := checkAndRaiseFDLimits(provider, 1000000)
-		// Don't fail test if this fails - it's expected on systems with low limits
-		if err != nil {
-			t.Logf("checkAndRaiseFDLimits(provider, 1000000) failed as expected: %v", err)
+	t.Run("ExceedsHardLimit", func(t *testing.T) {
+		// Should fail if requested exceeds hard limit
+		provider := &MockFDProvider{
+			SoftLimit: 1024,
+			HardLimit: 10000, // 10k hard limit
+		}
+		// Requesting 100k databases = 500k FDs needed, exceeds hard limit
+		err := checkAndRaiseFDLimits(provider, 100000)
+		if err == nil {
+			t.Error("expected checkAndRaiseFDLimits to fail when exceeding hard limit")
 		}
 	})
 }
