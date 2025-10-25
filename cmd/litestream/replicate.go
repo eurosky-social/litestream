@@ -179,8 +179,16 @@ func (c *ReplicateCommand) Run(ctx context.Context) (err error) {
 	expectedDatabases := len(dbs)
 	for _, dbConfig := range c.Config.DBs {
 		if dbConfig.Directory != "" && dbConfig.MaxDatabases != nil {
-			// Account for potential future databases in watched directories
-			expectedDatabases += *dbConfig.MaxDatabases - len(dbs)
+			// Count databases currently in this directory
+			dirDBCount := 0
+			for _, db := range dbs {
+				relPath, err := filepath.Rel(dbConfig.Directory, db.Path())
+				if err == nil && !strings.HasPrefix(relPath, "..") {
+					dirDBCount++
+				}
+			}
+			// Account for potential future databases in this watched directory
+			expectedDatabases += *dbConfig.MaxDatabases - dirDBCount
 		} else if dbConfig.Directory != "" {
 			// If no max set, calculate from FD limits
 			fdLimit, err := getFDLimit()
@@ -192,7 +200,8 @@ func (c *ReplicateCommand) Run(ctx context.Context) (err error) {
 					"directory", dbConfig.Directory,
 					"calculated_max", maxPossible,
 					"fd_limit", fdLimit)
-				expectedDatabases = maxPossible
+				// Add the FD-based limit, not overwrite total
+				expectedDatabases += maxPossible
 			}
 		}
 	}
