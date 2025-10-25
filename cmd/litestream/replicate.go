@@ -51,6 +51,7 @@ type ReplicateCommand struct {
 
 	// File descriptor management
 	fdLease *FDLease // manages FD slot reservations for database instances
+	fdTokens map[string]string // maps DB path -> FD lease token
 }
 
 func NewReplicateCommand() *ReplicateCommand {
@@ -59,6 +60,7 @@ func NewReplicateCommand() *ReplicateCommand {
 		watchedDirs:          make(map[string]*DBConfig),
 		directoryScanBackoff: litestream.NewExponentialBackoff(DefaultDirectoryScanInterval),
 		fdLease:              NewFDLeaseWithCleanup(1024, 10*time.Second, 10*time.Second), // placeholder, will be re-initialized in Run()
+		fdTokens:             make(map[string]string), // maps DB path to FD lease token
 	}
 }
 
@@ -443,6 +445,9 @@ func (c *ReplicateCommand) checkForNewDatabases(ctx context.Context) {
 				continue
 			}
 
+			// Store token for later release when DB is removed
+			c.fdTokens[dbPath] = token
+
 			// Add to Store's DB list
 			c.Store.AddDB(db)
 
@@ -486,6 +491,14 @@ func (c *ReplicateCommand) checkForNewDatabases(ctx context.Context) {
 
 			// Remove from store
 			if c.Store.RemoveDB(dbPath) {
+				// Release the FD lease token that was allocated for this database
+				if token, exists := c.fdTokens[dbPath]; exists {
+					if err := c.fdLease.Release(token); err != nil {
+						slog.Warn("failed to release FD slot for deleted database", "path", dbPath, "error", err)
+					}
+					delete(c.fdTokens, dbPath)
+				}
+
 				// Update metrics
 				databasesRemovedCounter.Inc()
 				monitoredDatabasesGauge.Set(float64(len(c.Store.DBs())))
