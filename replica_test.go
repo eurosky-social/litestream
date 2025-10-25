@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -493,23 +494,39 @@ func TestReplica_SyncRecordsBackoff(t *testing.T) {
 		db, sqldb := testingutil.MustOpenDBs(t)
 		defer testingutil.MustCloseDBs(t, db, sqldb)
 
-		// Create replica with invalid client path to force failure
-		replica := litestream.NewReplicaWithClient(db, file.NewReplicaClient("/nonexistent/path"))
-
-		// Initial backoff should be at base interval
-		initialInterval := replica.SyncBackoff().NextInterval()
-
-		// Trigger sync which will fail (no data to sync yet)
-		_ = replica.Sync(context.Background())
-
-		// Even though sync "succeeds" with no data, test backoff increases after client errors
-		// For a proper failure test, we'd need to write data and have client fail
-		// For now, just verify the mechanism exists
-		if replica.SyncBackoff() == nil {
-			t.Fatal("SyncBackoff should not be nil")
+		// Initial database sync to create data
+		if err := db.Sync(context.Background()); err != nil {
+			t.Fatal(err)
 		}
 
-		_ = initialInterval // Suppress unused warning
+		// Create a mock client that returns an error on WriteLTXFile
+		mockClient := &mock.ReplicaClient{
+			DeleteAllFunc: func(ctx context.Context) error { return nil },
+			LTXFilesFunc: func(ctx context.Context, level int, seek ltx.TXID, useMetadata bool) (ltx.FileIterator, error) {
+				return &mock.FileIterator{}, nil
+			},
+			OpenLTXFileFunc: func(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, offset, size int64) (io.ReadCloser, error) {
+				return nil, fmt.Errorf("mock client error")
+			},
+			WriteLTXFileFunc: func(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, r io.Reader) (*ltx.FileInfo, error) {
+				return nil, fmt.Errorf("mock client write error")
+			},
+			DeleteLTXFilesFunc: func(ctx context.Context, a []*ltx.FileInfo) error { return nil },
+		}
+
+		replica := litestream.NewReplicaWithClient(db, mockClient)
+
+		// Initial backoff interval
+		initialInterval := replica.SyncBackoff().NextInterval()
+
+		// Trigger sync which will fail due to mock client error
+		_ = replica.Sync(context.Background())
+
+		// After failure, backoff interval should increase
+		failedInterval := replica.SyncBackoff().NextInterval()
+		if failedInterval <= initialInterval {
+			t.Fatalf("Backoff interval should increase after failure: got %v, want > %v", failedInterval, initialInterval)
+		}
 	})
 
 	t.Run("Success", func(t *testing.T) {
@@ -523,7 +540,7 @@ func TestReplica_SyncRecordsBackoff(t *testing.T) {
 
 		replica := litestream.NewReplicaWithClient(db, file.NewReplicaClient(t.TempDir()))
 
-		// Record a failure first
+		// Record a failure first to increase the backoff interval
 		replica.SyncBackoff().RecordFailure()
 		failedInterval := replica.SyncBackoff().NextInterval()
 
@@ -532,7 +549,7 @@ func TestReplica_SyncRecordsBackoff(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		// Backoff should be reset to base
+		// Backoff should be reset to base after success
 		resetInterval := replica.SyncBackoff().NextInterval()
 		if resetInterval >= failedInterval {
 			t.Fatalf("Backoff should reset after success: got %v, want < %v", resetInterval, failedInterval)

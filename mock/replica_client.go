@@ -40,3 +40,36 @@ func (c *ReplicaClient) WriteLTXFile(ctx context.Context, level int, minTXID, ma
 func (c *ReplicaClient) DeleteLTXFiles(ctx context.Context, a []*ltx.FileInfo) error {
 	return c.DeleteLTXFilesFunc(ctx, a)
 }
+
+// FileIterator is a mock implementation of ltx.FileIterator for testing.
+type FileIterator struct {
+	items []*ltx.FileInfo
+	index int
+	err   error
+}
+
+func (it *FileIterator) Next() bool {
+	if it.err != nil {
+		return false
+	}
+	if it.index >= len(it.items) {
+		return false
+	}
+	it.index++
+	return it.index <= len(it.items)
+}
+
+func (it *FileIterator) Err() error {
+	return it.err
+}
+
+func (it *FileIterator) Item() *ltx.FileInfo {
+	if it.index > 0 && it.index <= len(it.items) {
+		return it.items[it.index-1]
+	}
+	return nil
+}
+
+func (it *FileIterator) Close() error {
+	return nil
+}
