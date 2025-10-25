@@ -2,19 +2,10 @@ package main
 
 import (
 	"github.com/prometheus/client_golang/prometheus"
-	dto "github.com/prometheus/client_model/go"
 )
 
-// getCounterVecValue extracts the value of a CounterVec for specific label values.
-// This is a shared test utility used across multiple test files.
+// getCounterVecValue is a test helper that delegates to the shared GetCounterVecValue function.
+// This wrapper maintains backward compatibility with existing test code.
 func getCounterVecValue(counterVec *prometheus.CounterVec, labelValues ...string) (float64, error) {
-	counter, err := counterVec.GetMetricWithLabelValues(labelValues...)
-	if err != nil {
-		return 0, err
-	}
-	metric := &dto.Metric{}
-	if err := counter.Write(metric); err != nil {
-		return 0, err
-	}
-	return metric.GetCounter().GetValue(), nil
+	return GetCounterVecValue(counterVec, labelValues...)
 }
