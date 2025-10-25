@@ -548,9 +548,10 @@ func (db *DB) releaseReadLock() error {
 	err := db.rtx.Rollback()
 	db.rtx = nil
 
-	// Ignore "transaction already committed or rolled back" errors that can occur
-	// during concurrent shutdown scenarios
-	if err != nil && err.Error() == "sql: transaction has already been committed or rolled back" {
+	// Ignore "transaction already committed or rolled back" errors (sql.ErrTxDone)
+	// that can occur during concurrent shutdown scenarios. Only ignore the specific
+	// error, not other rollback failures.
+	if err != nil && errors.Is(err, sql.ErrTxDone) {
 		return nil
 	}
 
