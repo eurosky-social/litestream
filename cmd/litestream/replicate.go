@@ -320,15 +320,19 @@ func (c *ReplicateCommand) monitorDirectory(ctx context.Context, dirPath string,
 	jitter := calculateJitteredDelay(scanInterval, dbIndex)
 	time.Sleep(jitter)
 
-	ticker := time.NewTicker(scanInterval)
-	defer ticker.Stop()
+	// Use a timer that respects backoff intervals
+	timer := time.NewTimer(scanInterval)
+	defer timer.Stop()
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-timer.C:
 			c.checkForNewDatabases(ctx)
+			// Use the backoff interval which may be longer after failures
+			nextInterval := c.directoryScanBackoff.NextInterval()
+			timer.Reset(nextInterval)
 		}
 	}
 }
