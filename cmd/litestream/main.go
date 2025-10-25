@@ -43,11 +43,13 @@ var errStop = errors.New("stop")
 
 // Sentinel errors for configuration validation
 var (
-	ErrInvalidSnapshotInterval   = errors.New("snapshot interval must be greater than 0")
-	ErrInvalidSnapshotRetention  = errors.New("snapshot retention must be greater than 0")
-	ErrInvalidCompactionInterval = errors.New("compaction interval must be greater than 0")
-	ErrInvalidSyncInterval       = errors.New("sync interval must be greater than 0")
-	ErrConfigFileNotFound        = errors.New("config file not found")
+	ErrInvalidSnapshotInterval          = errors.New("snapshot interval must be greater than 0")
+	ErrInvalidSnapshotRetention         = errors.New("snapshot retention must be greater than 0")
+	ErrInvalidCompactionInterval        = errors.New("compaction interval must be greater than 0")
+	ErrInvalidSyncInterval              = errors.New("sync interval must be greater than 0")
+	ErrPathAndDirectoryMutuallyExclusive = errors.New("cannot specify both 'path' and 'directory'")
+	ErrPathOrDirectoryRequired          = errors.New("must specify either 'path' or 'directory'")
+	ErrConfigFileNotFound               = errors.New("config file not found")
 )
 
 // ConfigValidationError wraps a validation error with additional context
@@ -293,7 +295,23 @@ func (c *Config) Validate() error {
 	}
 
 	// Validate database configs
-	for _, db := range c.DBs {
+	for idx, db := range c.DBs {
+		// Validate path XOR directory
+		if db.Path != "" && db.Directory != "" {
+			return &ConfigValidationError{
+				Err:   ErrPathAndDirectoryMutuallyExclusive,
+				Field: fmt.Sprintf("dbs[%d]", idx),
+				Value: nil,
+			}
+		}
+		if db.Path == "" && db.Directory == "" {
+			return &ConfigValidationError{
+				Err:   ErrPathOrDirectoryRequired,
+				Field: fmt.Sprintf("dbs[%d]", idx),
+				Value: nil,
+			}
+		}
+
 		// Validate sync intervals for replicas
 		if db.Replica != nil && db.Replica.SyncInterval != nil && *db.Replica.SyncInterval <= 0 {
 			return &ConfigValidationError{
@@ -408,8 +426,15 @@ func ParseConfig(r io.Reader, expandEnv bool) (_ Config, err error) {
 
 	// Normalize paths.
 	for _, dbConfig := range config.DBs {
-		if dbConfig.Path, err = expand(dbConfig.Path); err != nil {
-			return config, err
+		if dbConfig.Path != "" {
+			if dbConfig.Path, err = expand(dbConfig.Path); err != nil {
+				return config, err
+			}
+		}
+		if dbConfig.Directory != "" {
+			if dbConfig.Directory, err = expand(dbConfig.Directory); err != nil {
+				return config, err
+			}
 		}
 	}
 
@@ -442,6 +467,12 @@ type CompactionLevelConfig struct {
 // DBConfig represents the configuration for a single database.
 type DBConfig struct {
 	Path               string         `yaml:"path"`
+	Directory          string         `yaml:"directory"`
+	Pattern            string         `yaml:"pattern"`
+	Recursive          bool           `yaml:"recursive"`
+	FollowSymlinks     bool           `yaml:"follow-symlinks"`
+	ScanInterval       *time.Duration `yaml:"scan-interval"`
+	MaxDatabases       *int           `yaml:"max-databases"`
 	MetaPath           *string        `yaml:"meta-path"`
 	MonitorInterval    *time.Duration `yaml:"monitor-interval"`
 	CheckpointInterval *time.Duration `yaml:"checkpoint-interval"`
@@ -509,6 +540,213 @@ func NewDBFromConfig(dbc *DBConfig) (*litestream.DB, error) {
 	db.Replica = r
 
 	return db, nil
+}
+
+// NewDBsFromDirectoryConfig creates DB instances for all SQLite databases in a directory.
+func NewDBsFromDirectoryConfig(dbc *DBConfig) ([]*litestream.DB, error) {
+	// Find all SQLite databases in the directory
+	paths, err := FindSQLiteDatabases(dbc.Directory, dbc.Pattern, dbc.Recursive, dbc.FollowSymlinks)
+	if err != nil {
+		return nil, fmt.Errorf("failed to scan directory %q: %w", dbc.Directory, err)
+	}
+
+	// Check max databases limit
+	if dbc.MaxDatabases != nil && len(paths) > *dbc.MaxDatabases {
+		return nil, fmt.Errorf("found %d databases in %q, exceeds max-databases limit of %d",
+			len(paths), dbc.Directory, *dbc.MaxDatabases)
+	}
+
+	// Create a DB instance for each database found
+	var dbs []*litestream.DB
+	for _, dbPath := range paths {
+		// Use CopyDBConfigWithReplicaPath to properly set replica paths
+		dbConfig := CopyDBConfigWithReplicaPath(dbc, dbPath)
+
+		db, err := NewDBFromConfig(dbConfig)
+		if err != nil {
+			return nil, fmt.Errorf("failed to create DB for %q: %w", dbPath, err)
+		}
+		dbs = append(dbs, db)
+	}
+
+	return dbs, nil
+}
+
+// FindSQLiteDatabases scans a directory for SQLite database files.
+// It returns the absolute paths to all databases found.
+func FindSQLiteDatabases(dir, pattern string, recursive, followSymlinks bool) ([]string, error) {
+	// Default pattern if not specified
+	if pattern == "" {
+		pattern = "*.db"
+	}
+
+	// Resolve the directory to its real path for symlink validation
+	realDir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return nil, fmt.Errorf("failed to resolve directory: %w", err)
+	}
+
+	var paths []string
+
+	walkFn := func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+
+		// Skip symlinks unless explicitly allowed
+		if info.Mode()&os.ModeSymlink != 0 {
+			if !followSymlinks {
+				slog.Debug("skipping symlink", "path", path)
+				return nil
+			}
+			// If following symlinks, verify the target is still within the intended directory
+			realPath, err := filepath.EvalSymlinks(path)
+			if err != nil {
+				slog.Warn("failed to resolve symlink", "path", path, "error", err)
+				return nil
+			}
+			if !strings.HasPrefix(realPath, realDir) {
+				slog.Warn("skipping symlink outside directory", "path", path, "target", realPath)
+				// Skip just this file, not the whole directory
+				return nil
+			}
+		}
+
+		// Skip directories
+		if info.IsDir() {
+			// Skip subdirectories if not recursive
+			if !recursive && path != dir {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+
+		// Match file pattern
+		matched, err := filepath.Match(pattern, filepath.Base(path))
+		if err != nil {
+			return err
+		}
+		if !matched {
+			return nil
+		}
+
+		// Validate it's a SQLite database by checking the header
+		isSQLite, err := IsSQLiteDatabase(path)
+		if err != nil {
+			slog.Warn("failed to validate SQLite database", "path", path, "error", err)
+			return nil
+		}
+		if !isSQLite {
+			return nil
+		}
+
+		// Get absolute path
+		absPath, err := filepath.Abs(path)
+		if err != nil {
+			return err
+		}
+
+		paths = append(paths, absPath)
+		return nil
+	}
+
+	if err := filepath.Walk(dir, walkFn); err != nil {
+		return nil, err
+	}
+
+	return paths, nil
+}
+
+// IsSQLiteDatabase checks if a file is a SQLite database by reading its header.
+// SQLite databases start with "SQLite format 3\x00" (16 bytes).
+func IsSQLiteDatabase(path string) (bool, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+
+	// Read first 16 bytes
+	header := make([]byte, 16)
+	n, err := f.Read(header)
+	if err != nil {
+		return false, err
+	}
+	if n < 16 {
+		return false, nil
+	}
+
+	// Check for SQLite magic string
+	expected := []byte("SQLite format 3\x00")
+	return string(header) == string(expected), nil
+}
+
+// CopyDBConfigWithReplicaPath creates a copy of a DBConfig with a specific database path.
+// This is used for dynamic discovery to create individual DB instances from a directory config.
+// It modifies the replica path to include the database filename as a subdirectory.
+func CopyDBConfigWithReplicaPath(dbc *DBConfig, dbPath string) *DBConfig {
+	dbName := filepath.Base(dbPath)
+
+	// Create a copy of the replica config with modified path
+	var replicaCopy *ReplicaConfig
+	if dbc.Replica != nil {
+		rc := *dbc.Replica // Shallow copy
+
+		// Append database name to replica path/URL
+		if rc.Path != "" {
+			rc.Path = filepath.Join(rc.Path, dbName)
+		}
+		if rc.URL != "" {
+			// Parse URL and append database name to path
+			u, err := url.Parse(rc.URL)
+			if err == nil {
+				u.Path = path.Join(u.Path, dbName)
+				rc.URL = u.String()
+			}
+		}
+
+		replicaCopy = &rc
+	}
+
+	// Create copies of replicas slice if present (deprecated but still supported)
+	var replicasCopy []*ReplicaConfig
+	if len(dbc.Replicas) > 0 {
+		replicasCopy = make([]*ReplicaConfig, len(dbc.Replicas))
+		for i, r := range dbc.Replicas {
+			rc := *r // Shallow copy
+
+			// Append database name to replica path/URL
+			if rc.Path != "" {
+				rc.Path = filepath.Join(rc.Path, dbName)
+			}
+			if rc.URL != "" {
+				u, err := url.Parse(rc.URL)
+				if err == nil {
+					u.Path = path.Join(u.Path, dbName)
+					rc.URL = u.String()
+				}
+			}
+
+			replicasCopy[i] = &rc
+		}
+	}
+
+	return &DBConfig{
+		Path:               dbPath,
+		Directory:          "", // Clear directory field for individual DB
+		Pattern:            "",
+		Recursive:          false,
+		ScanInterval:       nil,
+		MaxDatabases:       nil,
+		MetaPath:           dbc.MetaPath,
+		MonitorInterval:    dbc.MonitorInterval,
+		CheckpointInterval: dbc.CheckpointInterval,
+		BusyTimeout:        dbc.BusyTimeout,
+		MinCheckpointPageN: dbc.MinCheckpointPageN,
+		MaxCheckpointPageN: dbc.MaxCheckpointPageN,
+		Replica:            replicaCopy,
+		Replicas:           replicasCopy,
+	}
 }
 
 // ByteSize is a custom type for parsing byte sizes from YAML.

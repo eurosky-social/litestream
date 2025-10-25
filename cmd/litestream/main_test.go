@@ -2,6 +2,7 @@ package main_test
 
 import (
 	"bytes"
+	"database/sql"
 	"errors"
 	"os"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 	"github.com/benbjohnson/litestream/gs"
 	"github.com/benbjohnson/litestream/s3"
 	"github.com/benbjohnson/litestream/sftp"
+	_ "github.com/mattn/go-sqlite3"
 )
 
 func TestOpenConfigFile(t *testing.T) {
@@ -1077,4 +1079,332 @@ dbs:
 			t.Errorf("client.Concurrency = %d, want %d (AWS SDK default will be used)", got, want)
 		}
 	})
+}
+
+// TestIsSQLiteDatabase tests SQLite file detection
+func TestIsSQLiteDatabase(t *testing.T) {
+	t.Run("ValidSQLiteFile", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "test.db")
+		createSQLiteDB(t, dbPath)
+
+
+		if got, err := main.IsSQLiteDatabase(dbPath); err != nil {
+			t.Fatal(err)
+		} else if want := true; got != want {
+			t.Fatalf("IsSQLiteDatabase()=%v, want %v", got, want)
+		}
+	})
+
+	t.Run("NonSQLiteFile", func(t *testing.T) {
+		// Create a non-SQLite file
+		path := filepath.Join(t.TempDir(), "not-sqlite.txt")
+		if err := os.WriteFile(path, []byte("not a sqlite database"), 0666); err != nil {
+			t.Fatal(err)
+		}
+
+		if got, err := main.IsSQLiteDatabase(path); err != nil {
+			t.Fatal(err)
+		} else if want := false; got != want {
+			t.Fatalf("IsSQLiteDatabase()=%v, want %v", got, want)
+		}
+	})
+
+	t.Run("NonexistentFile", func(t *testing.T) {
+		if _, err := main.IsSQLiteDatabase("/nonexistent/file.db"); err == nil {
+			t.Fatal("expected error for nonexistent file")
+		}
+	})
+
+	t.Run("Directory", func(t *testing.T) {
+		if _, err := main.IsSQLiteDatabase(t.TempDir()); err == nil {
+			t.Fatal("expected error for directory")
+		}
+	})
+}
+
+// TestFindSQLiteDatabases tests directory scanning for SQLite files
+func TestFindSQLiteDatabases(t *testing.T) {
+	t.Run("NonRecursive", func(t *testing.T) {
+		dir := t.TempDir()
+
+		// Create SQLite databases
+		createSQLiteDB(t, filepath.Join(dir, "db1.db"))
+		createSQLiteDB(t, filepath.Join(dir, "db2.db"))
+
+		// Create non-SQLite file
+		os.WriteFile(filepath.Join(dir, "not-db.txt"), []byte("text"), 0666)
+
+		// Create subdirectory with database (should not be found in non-recursive mode)
+		subdir := filepath.Join(dir, "subdir")
+		os.MkdirAll(subdir, 0755)
+		createSQLiteDB(t, filepath.Join(subdir, "db3.db"))
+
+		if paths, err := main.FindSQLiteDatabases(dir, "*.db", false, false); err != nil {
+			t.Fatal(err)
+		} else if got, want := len(paths), 2; got != want {
+			t.Fatalf("found %d databases, want %d: %v", got, want, paths)
+		}
+	})
+
+	t.Run("Recursive", func(t *testing.T) {
+		dir := t.TempDir()
+
+		// Create databases in root
+		createSQLiteDB(t, filepath.Join(dir, "db1.db"))
+
+		// Create databases in subdirectory
+		subdir := filepath.Join(dir, "subdir")
+		os.MkdirAll(subdir, 0755)
+		createSQLiteDB(t, filepath.Join(subdir, "db2.db"))
+
+		// Create database in nested subdirectory
+		nestedDir := filepath.Join(subdir, "nested")
+		os.MkdirAll(nestedDir, 0755)
+		createSQLiteDB(t, filepath.Join(nestedDir, "db3.db"))
+
+		if paths, err := main.FindSQLiteDatabases(dir, "*.db", true, false); err != nil {
+			t.Fatal(err)
+		} else if got, want := len(paths), 3; got != want {
+			t.Fatalf("found %d databases, want %d: %v", got, want, paths)
+		}
+	})
+
+	t.Run("EmptyDirectory", func(t *testing.T) {
+		if paths, err := main.FindSQLiteDatabases(t.TempDir(), "*.db", false, false); err != nil {
+			t.Fatal(err)
+		} else if got, want := len(paths), 0; got != want {
+			t.Fatalf("found %d databases in empty directory, want %d", got, want)
+		}
+	})
+
+	t.Run("NonexistentDirectory", func(t *testing.T) {
+		if _, err := main.FindSQLiteDatabases("/nonexistent/directory", "*.db", false, false); err == nil {
+			t.Fatal("expected error for nonexistent directory")
+		}
+	})
+
+	t.Run("PatternMatching", func(t *testing.T) {
+		dir := t.TempDir()
+
+		// Create databases with different extensions
+		createSQLiteDB(t, filepath.Join(dir, "app.db"))
+		createSQLiteDB(t, filepath.Join(dir, "data.sqlite"))
+		createSQLiteDB(t, filepath.Join(dir, "test.db3"))
+
+		// Test *.db pattern
+		if paths, err := main.FindSQLiteDatabases(dir, "*.db", false, false); err != nil {
+			t.Fatal(err)
+		} else if got, want := len(paths), 1; got != want {
+			t.Fatalf("*.db pattern: found %d files, want %d", got, want)
+		}
+
+		// Test *.sqlite pattern
+		if paths, err := main.FindSQLiteDatabases(dir, "*.sqlite", false, false); err != nil {
+			t.Fatal(err)
+		} else if got, want := len(paths), 1; got != want {
+			t.Fatalf("*.sqlite pattern: found %d files, want %d", got, want)
+		}
+
+		// Test * pattern (all files)
+		if paths, err := main.FindSQLiteDatabases(dir, "*", false, false); err != nil {
+			t.Fatal(err)
+		} else if got, want := len(paths), 3; got != want {
+			t.Fatalf("* pattern: found %d SQLite files, want %d", got, want)
+		}
+	})
+}
+
+// TestCopyDBConfigWithReplicaPath tests that replica paths are correctly modified
+func TestCopyDBConfigWithReplicaPath(t *testing.T) {
+	t.Run("WithReplicaPath", func(t *testing.T) {
+		original := &main.DBConfig{
+			Directory: "/watch/dir",
+			Replica: &main.ReplicaConfig{
+				Type: "file",
+				Path: "/replicas",
+			},
+		}
+
+		dbPath := "/watch/dir/mydb.db"
+		copied := main.CopyDBConfigWithReplicaPath(original, dbPath)
+
+		if got, want := copied.Path, dbPath; got != want {
+			t.Fatalf("Path=%q, want %q", got, want)
+		} else if got, want := copied.Directory, ""; got != want {
+			t.Fatalf("Directory=%q, want %q (should be cleared)", got, want)
+		} else if copied.Replica == nil {
+			t.Fatal("expected Replica to be copied")
+		} else if got, want := copied.Replica.Path, filepath.Join("/replicas", "mydb.db"); got != want {
+			t.Fatalf("Replica.Path=%q, want %q", got, want)
+		}
+	})
+
+	t.Run("WithReplicaURL", func(t *testing.T) {
+		original := &main.DBConfig{
+			Directory: "/watch/dir",
+			Replica: &main.ReplicaConfig{
+				Type: "s3",
+				URL:  "s3://bucket/path",
+			},
+		}
+
+		dbPath := "/watch/dir/mydb.db"
+		copied := main.CopyDBConfigWithReplicaPath(original, dbPath)
+
+		if copied.Replica == nil {
+			t.Fatal("expected Replica to be copied")
+		} else if got, want := copied.Replica.URL, "s3://bucket/path/mydb.db"; got != want {
+			t.Fatalf("Replica.URL=%q, want %q", got, want)
+		}
+	})
+
+	t.Run("WithoutReplica", func(t *testing.T) {
+		original := &main.DBConfig{
+			Directory: "/watch/dir",
+			Replica:   nil,
+		}
+
+		dbPath := "/watch/dir/mydb.db"
+		copied := main.CopyDBConfigWithReplicaPath(original, dbPath)
+
+		if got, want := copied.Path, dbPath; got != want {
+			t.Fatalf("Path=%q, want %q", got, want)
+		} else if copied.Replica != nil {
+			t.Fatal("expected Replica to remain nil")
+		}
+	})
+
+	t.Run("PreservesOtherFields", func(t *testing.T) {
+		interval := 10 * time.Second
+		minPages := 1000
+		maxPages := 10000
+
+		original := &main.DBConfig{
+			Directory:          "/watch/dir",
+			MonitorInterval:    &interval,
+			MinCheckpointPageN: &minPages,
+			MaxCheckpointPageN: &maxPages,
+			Replica: &main.ReplicaConfig{
+				Type: "file",
+				Path: "/replicas",
+			},
+		}
+
+		dbPath := "/watch/dir/mydb.db"
+		copied := main.CopyDBConfigWithReplicaPath(original, dbPath)
+
+		if copied.MonitorInterval == nil {
+			t.Fatal("expected MonitorInterval to be preserved")
+		} else if got, want := *copied.MonitorInterval, interval; got != want {
+			t.Fatalf("MonitorInterval=%v, want %v", got, want)
+		}
+
+		if copied.MinCheckpointPageN == nil {
+			t.Fatal("expected MinCheckpointPageN to be preserved")
+		} else if got, want := *copied.MinCheckpointPageN, minPages; got != want {
+			t.Fatalf("MinCheckpointPageN=%v, want %v", got, want)
+		}
+
+		if copied.MaxCheckpointPageN == nil {
+			t.Fatal("expected MaxCheckpointPageN to be preserved")
+		} else if got, want := *copied.MaxCheckpointPageN, maxPages; got != want {
+			t.Fatalf("MaxCheckpointPageN=%v, want %v", got, want)
+		}
+	})
+}
+
+// TestConfig_Validate_DirectoryVsPath tests path XOR directory validation
+func TestConfig_Validate_DirectoryVsPath(t *testing.T) {
+	t.Run("BothPathAndDirectory", func(t *testing.T) {
+		filename := filepath.Join(t.TempDir(), "litestream.yml")
+		if err := os.WriteFile(filename, []byte(`
+dbs:
+  - path: /path/to/db
+    directory: /watch/dir
+    replicas:
+      - type: file
+        path: /replicas
+`[1:]), 0666); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := main.ReadConfigFile(filename, false); err == nil {
+			t.Fatal("expected error when both path and directory are specified")
+		} else if !strings.Contains(err.Error(), "cannot specify both") {
+			t.Fatalf("expected 'cannot specify both' error, got: %v", err)
+		}
+	})
+
+	t.Run("NeitherPathNorDirectory", func(t *testing.T) {
+		filename := filepath.Join(t.TempDir(), "litestream.yml")
+		if err := os.WriteFile(filename, []byte(`
+dbs:
+  - replicas:
+      - type: file
+        path: /replicas
+`[1:]), 0666); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := main.ReadConfigFile(filename, false); err == nil {
+			t.Fatal("expected error when neither path nor directory are specified")
+		} else if !strings.Contains(err.Error(), "must specify either") {
+			t.Fatalf("expected 'must specify either' error, got: %v", err)
+		}
+	})
+
+	t.Run("ValidPath", func(t *testing.T) {
+		filename := filepath.Join(t.TempDir(), "litestream.yml")
+		if err := os.WriteFile(filename, []byte(`
+dbs:
+  - path: /path/to/db
+    replicas:
+      - type: file
+        path: /replicas
+`[1:]), 0666); err != nil {
+			t.Fatal(err)
+		}
+
+		if config, err := main.ReadConfigFile(filename, false); err != nil {
+			t.Fatalf("unexpected error with valid path: %v", err)
+		} else if got, want := len(config.DBs), 1; got != want {
+			t.Fatalf("len(DBs)=%d, want %d", got, want)
+		}
+	})
+
+	t.Run("ValidDirectory", func(t *testing.T) {
+		filename := filepath.Join(t.TempDir(), "litestream.yml")
+		if err := os.WriteFile(filename, []byte(`
+dbs:
+  - directory: /watch/dir
+    pattern: "*.db"
+    replicas:
+      - type: file
+        path: /replicas
+`[1:]), 0666); err != nil {
+			t.Fatal(err)
+		}
+
+		if config, err := main.ReadConfigFile(filename, false); err != nil {
+			t.Fatalf("unexpected error with valid directory: %v", err)
+		} else if got, want := len(config.DBs), 1; got != want {
+			t.Fatalf("len(DBs)=%d, want %d", got, want)
+		} else if got, want := config.DBs[0].Directory, "/watch/dir"; got != want {
+			t.Fatalf("Directory=%q, want %q", got, want)
+		}
+	})
+}
+
+// Helper function to create a real SQLite database for testing
+func createSQLiteDB(t *testing.T, path string) {
+	t.Helper()
+	db, err := sql.Open("sqlite3", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	if _, err := db.Exec("CREATE TABLE IF NOT EXISTS t (id INTEGER)"); err != nil {
+		t.Fatal(err)
+	}
 }

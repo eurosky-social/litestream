@@ -10,9 +10,13 @@ import (
 	_ "net/http/pprof"
 	"os"
 	"os/exec"
-	"strings"
+	"path/filepath"
+	"sync"
+	"time"
 
 	"github.com/mattn/go-shellwords"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
 	"github.com/benbjohnson/litestream"
@@ -23,6 +27,9 @@ import (
 	"github.com/benbjohnson/litestream/s3"
 	"github.com/benbjohnson/litestream/sftp"
 )
+
+// DefaultDirectoryScanInterval is the default interval for scanning directories for new databases.
+const DefaultDirectoryScanInterval = 30 * time.Second
 
 // ReplicateCommand represents a command that continuously replicates SQLite databases.
 type ReplicateCommand struct {
@@ -36,11 +43,22 @@ type ReplicateCommand struct {
 
 	// Manages the set of databases & compaction levels.
 	Store *litestream.Store
+
+	// Directory watching state
+	watchedDirsMu        sync.RWMutex
+	watchedDirs          map[string]*DBConfig             // maps directory path to its config
+	directoryScanBackoff *litestream.ExponentialBackoff // exponential backoff for directory scan failures
+
+	// File descriptor management
+	fdLease *FDLease // manages FD slot reservations for database instances
 }
 
 func NewReplicateCommand() *ReplicateCommand {
 	return &ReplicateCommand{
-		execCh: make(chan error),
+		execCh:               make(chan error),
+		watchedDirs:          make(map[string]*DBConfig),
+		directoryScanBackoff: litestream.NewExponentialBackoff(DefaultDirectoryScanInterval),
+		fdLease:              NewFDLeaseWithCleanup(1024, 10*time.Second, 10*time.Second), // placeholder, will be re-initialized in Run()
 	}
 }
 
@@ -77,14 +95,9 @@ func (c *ReplicateCommand) ParseFlags(_ context.Context, args []string) (err err
 
 		// Initialize config with defaults when using command-line arguments
 		c.Config = DefaultConfig()
-		initLog(os.Stdout, "INFO", "text")
 
 		dbConfig := &DBConfig{Path: fs.Arg(0)}
 		for _, u := range fs.Args()[1:] {
-			// Check if this looks like a flag that was placed after positional arguments
-			if strings.HasPrefix(u, "-") {
-				return fmt.Errorf("flag %q must be positioned before DB_PATH and REPLICA_URL arguments", u)
-			}
 			syncInterval := litestream.DefaultSyncInterval
 			dbConfig.Replicas = append(dbConfig.Replicas, &ReplicaConfig{
 				URL:          u,
@@ -123,14 +136,74 @@ func (c *ReplicateCommand) Run(ctx context.Context) (err error) {
 		slog.Error("no databases specified in configuration")
 	}
 
-	dbs := make([]*litestream.DB, 0, len(c.Config.DBs))
+	// Validate max-databases settings before proceeding
+	fdProvider := &SystemFDProvider{}
 	for _, dbConfig := range c.Config.DBs {
-		db, err := NewDBFromConfig(dbConfig)
-		if err != nil {
-			return err
+		if dbConfig.MaxDatabases != nil {
+			if err := validateMaxDatabases(fdProvider, *dbConfig.MaxDatabases); err != nil {
+				return fmt.Errorf("invalid max-databases configuration for directory %q: %w",
+					dbConfig.Directory, err)
+			}
 		}
-		dbs = append(dbs, db)
 	}
+
+	var dbs []*litestream.DB
+	for _, dbConfig := range c.Config.DBs {
+		// Handle directory configuration
+		if dbConfig.Directory != "" {
+			dirDbs, err := NewDBsFromDirectoryConfig(dbConfig)
+			if err != nil {
+				return err
+			}
+			dbs = append(dbs, dirDbs...)
+			slog.Info("found databases in directory", "directory", dbConfig.Directory, "count", len(dirDbs))
+
+			// Track this directory for runtime monitoring
+			c.watchedDirsMu.Lock()
+			c.watchedDirs[dbConfig.Directory] = dbConfig
+			c.watchedDirsMu.Unlock()
+		} else {
+			// Handle single database configuration
+			db, err := NewDBFromConfig(dbConfig)
+			if err != nil {
+				return err
+			}
+			dbs = append(dbs, db)
+		}
+	}
+
+	// Calculate expected number of databases including max from watched directories
+	expectedDatabases := len(dbs)
+	for _, dbConfig := range c.Config.DBs {
+		if dbConfig.Directory != "" && dbConfig.MaxDatabases != nil {
+			// Account for potential future databases in watched directories
+			expectedDatabases += *dbConfig.MaxDatabases - len(dbs)
+		} else if dbConfig.Directory != "" {
+			// If no max set, calculate from FD limits
+			fdLimit, err := getFDLimit()
+			if err != nil {
+				slog.Warn("failed to get FD limit, cannot calculate max databases", "error", err)
+			} else {
+				maxPossible := calculateMaxDatabasesFromLimit(fdLimit)
+				slog.Info("no max-databases set for directory, calculated from FD limit",
+					"directory", dbConfig.Directory,
+					"calculated_max", maxPossible,
+					"fd_limit", fdLimit)
+				expectedDatabases = maxPossible
+			}
+		}
+	}
+
+	// Check and raise FD limits before opening databases
+	if err := checkAndRaiseFDLimits(fdProvider, expectedDatabases); err != nil {
+		return fmt.Errorf("file descriptor limit check failed: %w", err)
+	}
+
+	// Re-initialize FDLease with actual FD limit for token-based reservation
+	soft, _, _ := fdProvider.GetLimit()
+	c.fdLease.Stop() // Stop placeholder instance
+	c.fdLease = NewFDLeaseWithCleanup(int64(soft), 10*time.Second, 10*time.Second)
+	defer c.fdLease.Stop()
 
 	levels := c.Config.CompactionLevels()
 	c.Store = litestream.NewStore(dbs, levels)
@@ -145,6 +218,9 @@ func (c *ReplicateCommand) Run(ctx context.Context) (err error) {
 	if err := c.Store.Open(ctx); err != nil {
 		return fmt.Errorf("cannot open store: %w", err)
 	}
+
+	// Update metrics with initial database count
+	monitoredDatabasesGauge.Set(float64(len(c.Store.DBs())))
 
 	// Notify user that initialization is done.
 	for _, db := range c.Store.DBs() {
@@ -179,8 +255,10 @@ func (c *ReplicateCommand) Run(ctx context.Context) (err error) {
 		}
 
 		slog.Info("serving metrics on", "url", fmt.Sprintf("http://%s/metrics", hostport))
+		slog.Info("serving health endpoint on", "url", fmt.Sprintf("http://%s/health", hostport))
 		go func() {
 			http.Handle("/metrics", promhttp.Handler())
+			http.Handle("/health", createHealthHandler(c, fdProvider))
 			if err := http.ListenAndServe(c.Config.Addr, nil); err != nil {
 				slog.Error("cannot start metrics server", "error", err)
 			}
@@ -204,7 +282,216 @@ func (c *ReplicateCommand) Run(ctx context.Context) (err error) {
 		go func() { c.execCh <- c.cmd.Wait() }()
 	}
 
+	// Start directory monitoring for runtime database detection
+	// Spawn one goroutine per directory with its own scan interval
+	c.watchedDirsMu.RLock()
+	for dirPath, dbConfig := range c.watchedDirs {
+		scanInterval := DefaultDirectoryScanInterval
+		if dbConfig.ScanInterval != nil {
+			scanInterval = *dbConfig.ScanInterval
+		}
+		go c.monitorDirectory(ctx, dirPath, dbConfig, scanInterval)
+	}
+	c.watchedDirsMu.RUnlock()
+
 	return nil
+}
+
+// monitorDirectory polls a single watched directory for new SQLite databases
+// and dynamically adds them to replication.
+func (c *ReplicateCommand) monitorDirectory(ctx context.Context, dirPath string, dbConfig *DBConfig, scanInterval time.Duration) {
+	slog.Info("starting directory monitoring", "directory", dirPath, "scan_interval", scanInterval)
+
+	// Add deterministic jitter using van der Corput sequence to stagger directory scans
+	// Use current database count as index for deterministic, evenly-distributed jitter
+	dbIndex := len(c.Store.DBs())
+	jitter := calculateJitteredDelay(scanInterval, dbIndex)
+	time.Sleep(jitter)
+
+	ticker := time.NewTicker(scanInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			c.checkForNewDatabases(ctx)
+		}
+	}
+}
+
+// checkForNewDatabases scans watched directories for new databases
+// and adds them to the Store if found.
+func (c *ReplicateCommand) checkForNewDatabases(ctx context.Context) {
+	// Copy watchedDirs map to avoid holding lock during I/O operations
+	c.watchedDirsMu.RLock()
+	dirs := make(map[string]*DBConfig, len(c.watchedDirs))
+	for k, v := range c.watchedDirs {
+		dirs[k] = v
+	}
+	c.watchedDirsMu.RUnlock()
+
+	for dirPath, dbConfig := range dirs {
+		// Track scan duration
+		scanStart := time.Now()
+
+		// Find all databases in directory
+		foundPaths, err := FindSQLiteDatabases(dirPath, dbConfig.Pattern, dbConfig.Recursive, dbConfig.FollowSymlinks)
+		directoryScanDurationHistogram.Observe(time.Since(scanStart).Seconds())
+
+		if err != nil {
+			directoryScanErrorsCounter.Inc()
+			c.directoryScanBackoff.RecordFailure()
+			slog.Error("failed to scan directory for new databases", "directory", dirPath, "error", err)
+			continue
+		}
+		c.directoryScanBackoff.RecordSuccess()
+
+		// Get currently tracked database paths
+		existingPaths := make(map[string]bool)
+		existingCount := 0
+		for _, db := range c.Store.DBs() {
+			dbPath := db.Path()
+			existingPaths[dbPath] = true
+			// Count databases from this directory
+			if dbConfig.Directory != "" && filepath.Dir(dbPath) == dirPath {
+				existingCount++
+			}
+		}
+
+		// Check max database limit for this directory
+		maxDatabases := 0
+		if dbConfig.MaxDatabases != nil {
+			maxDatabases = *dbConfig.MaxDatabases
+		}
+		addedCount := 0
+
+		// Find new databases not yet tracked
+		for _, dbPath := range foundPaths {
+			if existingPaths[dbPath] {
+				continue // Already tracking this database
+			}
+
+			// Check if we've hit the maximum database limit
+			if maxDatabases > 0 && (existingCount+addedCount) >= maxDatabases {
+				databasesSkippedCounter.WithLabelValues("max_limit").Inc()
+				slog.Warn("skipping database due to max-databases limit",
+					"path", dbPath,
+					"directory", dirPath,
+					"limit", maxDatabases,
+					"current", existingCount+addedCount)
+				continue
+			}
+
+			// Check if we're approaching FD limits
+			currentFDs, err := getCurrentFDCount()
+			if err != nil {
+				slog.Warn("failed to get current FD count", "error", err)
+			} else {
+				fdLimit, err := getFDLimit()
+				if err != nil {
+					slog.Warn("failed to get FD limit", "error", err)
+				} else {
+					// Check if adding this database would exceed 90% of the limit
+					neededFDs := currentFDs + FDsPerDatabase
+					if uint64(neededFDs) > (fdLimit * 9 / 10) {
+						databasesSkippedCounter.WithLabelValues("fd_limit").Inc()
+						slog.Warn("skipping database due to file descriptor limit",
+							"path", dbPath,
+							"current_fds", currentFDs,
+							"fd_limit", fdLimit,
+							"usage_percent", (currentFDs*100)/int(fdLimit))
+						continue
+					}
+				}
+			}
+
+			// Create config copy with database-specific replica path
+			dbConfigCopy := CopyDBConfigWithReplicaPath(dbConfig, dbPath)
+
+			// Acquire FD slot reservation token
+			token, err := c.fdLease.Acquire()
+			if err != nil {
+				slog.Warn("failed to acquire FD slot", "path", dbPath, "error", err)
+				databasesSkippedCounter.WithLabelValues("fd_limit").Inc()
+				continue
+			}
+
+			// Create and initialize new DB
+			db, err := NewDBFromConfig(dbConfigCopy)
+			if err != nil {
+				// Token will auto-expire, no manual cleanup needed
+				databaseOperationErrorsCounter.WithLabelValues("create").Inc()
+				slog.Error("failed to create DB for new database", "path", dbPath, "error", err)
+				continue
+			}
+
+			// Open the database to start replication
+			// Note: Open() starts a monitor goroutine that automatically handles initialization and syncing
+			if err := db.Open(); err != nil {
+				// Token will auto-expire
+				databaseOperationErrorsCounter.WithLabelValues("open").Inc()
+				slog.Error("failed to open new database", "path", dbPath, "error", err)
+				continue
+			}
+
+			// Commit token to mark database as active
+			if err := c.fdLease.Commit(token); err != nil {
+				slog.Error("failed to commit FD slot", "path", dbPath, "error", err)
+				continue
+			}
+
+			// Add to Store's DB list
+			c.Store.AddDB(db)
+
+			// Update counters and metrics
+			addedCount++
+			databasesAddedCounter.Inc()
+			monitoredDatabasesGauge.Set(float64(len(c.Store.DBs())))
+
+			slog.Info("detected and started replicating new database", "path", dbPath)
+		}
+
+		// Check for deleted databases
+		// Build set of found paths for quick lookup
+		foundPathsSet := make(map[string]bool, len(foundPaths))
+		for _, p := range foundPaths {
+			foundPathsSet[p] = true
+		}
+
+		// Check all tracked databases from this directory
+		for _, db := range c.Store.DBs() {
+			dbPath := db.Path()
+
+			// Skip if not from this directory
+			if dbConfig.Directory != "" && filepath.Dir(dbPath) != dirPath {
+				continue
+			}
+
+			// Skip if database still exists
+			if foundPathsSet[dbPath] {
+				continue
+			}
+
+			// Database was deleted - close and remove it
+			slog.Info("detected deleted database, stopping replication", "path", dbPath)
+
+			// Close the database gracefully
+			if err := db.Close(ctx); err != nil {
+				databaseOperationErrorsCounter.WithLabelValues("close").Inc()
+				slog.Error("error closing deleted database", "path", dbPath, "error", err)
+			}
+
+			// Remove from store
+			if c.Store.RemoveDB(dbPath) {
+				// Update metrics
+				databasesRemovedCounter.Inc()
+				monitoredDatabasesGauge.Set(float64(len(c.Store.DBs())))
+				slog.Info("stopped replicating deleted database", "path", dbPath)
+			}
+		}
+	}
 }
 
 // Close closes all open databases.
@@ -248,4 +535,82 @@ Arguments:
 	    Disables environment variable expansion in configuration file.
 
 `[1:], DefaultConfigPath())
+}
+
+// Directory monitoring metrics.
+var (
+	monitoredDatabasesGauge = promauto.NewGauge(prometheus.GaugeOpts{
+		Name: "litestream_monitored_databases",
+		Help: "Current number of databases being replicated",
+	})
+
+	databasesAddedCounter = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "litestream_databases_added_total",
+		Help: "Total number of databases dynamically added at runtime",
+	})
+
+	directoryScanErrorsCounter = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "litestream_directory_scan_errors_total",
+		Help: "Total number of errors encountered while scanning directories",
+	})
+
+	directoryScanDurationHistogram = promauto.NewHistogram(prometheus.HistogramOpts{
+		Name:    "litestream_directory_scan_duration_seconds",
+		Help:    "Time spent scanning directories for new databases",
+		Buckets: prometheus.DefBuckets,
+	})
+
+	databasesSkippedCounter = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "litestream_databases_skipped_total",
+		Help: "Total number of databases skipped due to limits or errors",
+	}, []string{"reason"})
+
+	databasesRemovedCounter = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "litestream_databases_removed_total",
+		Help: "Total number of databases removed after deletion detection",
+	})
+
+	databaseOperationErrorsCounter = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "litestream_database_operation_errors_total",
+		Help: "Total number of database operation errors by operation type",
+	}, []string{"operation"})
+)
+
+// GetDatabaseOperationErrorsCounter returns the database operation errors counter for testing.
+func GetDatabaseOperationErrorsCounter() *prometheus.CounterVec {
+	return databaseOperationErrorsCounter
+}
+
+// binaryJitter generates a deterministic jitter value using van der Corput sequence in base 2.
+// Returns a value in [0, 1] that spreads databases evenly across the scan interval.
+// Actual sequence: 0.5, 0.25, 0.75, 0.125, 0.625, 0.375, 0.875, 0.0625, ...
+// Algorithm: Reverse binary representation of (index+1) and interpret as fractional binary.
+// Why index+1? van der Corput sequence starts at n=1, so index 0 maps to n=1.
+func binaryJitter(index int) float64 {
+	if index < 0 {
+		return 0.0 // Defensive: prevent infinite loop
+	}
+
+	result := 0.0
+	denominator := 2.0
+	n := index + 1 // van der Corput is 1-indexed
+
+	// Extract bits from LSB to MSB and place them after decimal point
+	// Example: n=5 (101₂) → 0.101₂ = 1/2 + 0/4 + 1/8 = 0.625
+	for n > 0 {
+		if n&1 == 1 {
+			result += 1.0 / denominator
+		}
+		denominator *= 2.0
+		n >>= 1
+	}
+
+	return result
+}
+
+// calculateJitteredDelay calculates the delay before starting directory scan
+// based on database index using binary jitter (van der Corput sequence).
+func calculateJitteredDelay(interval time.Duration, dbIndex int) time.Duration {
+	jitterPercent := binaryJitter(dbIndex)
+	return time.Duration(float64(interval) * jitterPercent)
 }

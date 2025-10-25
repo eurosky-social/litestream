@@ -238,3 +238,199 @@ func TestStore_SnapshotInterval_Default(t *testing.T) {
 			store.SnapshotInterval)
 	}
 }
+
+// TestStore_AddDB tests that databases can be added to the store dynamically.
+func TestStore_AddDB(t *testing.T) {
+	t.Run("AddSingleDB", func(t *testing.T) {
+		db0, sqldb0 := testingutil.MustOpenDBs(t)
+		defer testingutil.MustCloseDBs(t, db0, sqldb0)
+
+		// Create store with no initial databases but with compaction levels
+		levels := litestream.CompactionLevels{
+			{Level: 0},
+			{Level: 1, Interval: 1 * time.Hour},
+		}
+		store := litestream.NewStore(nil, levels)
+		store.CompactionMonitorEnabled = false
+		if err := store.Open(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close(t.Context())
+
+		// Verify store starts empty
+		if got := len(store.DBs()); got != 0 {
+			t.Fatalf("expected 0 databases, got %d", got)
+		}
+
+		// Add a database
+		store.AddDB(db0)
+
+		// Verify database was added
+		dbs := store.DBs()
+		if got := len(dbs); got != 1 {
+			t.Fatalf("expected 1 database after AddDB, got %d", got)
+		}
+		if dbs[0].Path() != db0.Path() {
+			t.Errorf("expected database path %s, got %s", db0.Path(), dbs[0].Path())
+		}
+	})
+
+	t.Run("AddMultipleDBs", func(t *testing.T) {
+		db0, sqldb0 := testingutil.MustOpenDBs(t)
+		defer testingutil.MustCloseDBs(t, db0, sqldb0)
+
+		db1, sqldb1 := testingutil.MustOpenDBs(t)
+		defer testingutil.MustCloseDBs(t, db1, sqldb1)
+
+		db2, sqldb2 := testingutil.MustOpenDBs(t)
+		defer testingutil.MustCloseDBs(t, db2, sqldb2)
+
+		// Create store with one initial database and compaction levels
+		levels := litestream.CompactionLevels{
+			{Level: 0},
+			{Level: 1, Interval: 1 * time.Hour},
+		}
+		store := litestream.NewStore([]*litestream.DB{db0}, levels)
+		store.CompactionMonitorEnabled = false
+		if err := store.Open(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close(t.Context())
+
+		// Verify initial count
+		if got := len(store.DBs()); got != 1 {
+			t.Fatalf("expected 1 database initially, got %d", got)
+		}
+
+		// Add two more databases
+		store.AddDB(db1)
+		store.AddDB(db2)
+
+		// Verify all three databases are tracked
+		dbs := store.DBs()
+		if got := len(dbs); got != 3 {
+			t.Fatalf("expected 3 databases after adding 2, got %d", got)
+		}
+
+		// Verify paths are correct
+		paths := make(map[string]bool)
+		for _, db := range dbs {
+			paths[db.Path()] = true
+		}
+		if !paths[db0.Path()] || !paths[db1.Path()] || !paths[db2.Path()] {
+			t.Error("not all expected databases were found in store")
+		}
+	})
+}
+
+// TestStore_RemoveDB tests that databases can be removed from the store.
+func TestStore_RemoveDB(t *testing.T) {
+	t.Run("RemoveExistingDB", func(t *testing.T) {
+		db0, sqldb0 := testingutil.MustOpenDBs(t)
+		defer testingutil.MustCloseDBs(t, db0, sqldb0)
+
+		db1, sqldb1 := testingutil.MustOpenDBs(t)
+		defer testingutil.MustCloseDBs(t, db1, sqldb1)
+
+		// Create store with two databases and compaction levels
+		levels := litestream.CompactionLevels{
+			{Level: 0},
+			{Level: 1, Interval: 1 * time.Hour},
+		}
+		store := litestream.NewStore([]*litestream.DB{db0, db1}, levels)
+		store.CompactionMonitorEnabled = false
+		if err := store.Open(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close(t.Context())
+
+		// Verify initial count
+		if got := len(store.DBs()); got != 2 {
+			t.Fatalf("expected 2 databases initially, got %d", got)
+		}
+
+		// Remove first database
+		removed := store.RemoveDB(db0.Path())
+		if !removed {
+			t.Fatal("RemoveDB returned false, expected true")
+		}
+
+		// Verify only one database remains
+		dbs := store.DBs()
+		if got := len(dbs); got != 1 {
+			t.Fatalf("expected 1 database after removal, got %d", got)
+		}
+		if dbs[0].Path() != db1.Path() {
+			t.Errorf("expected remaining database to be db1, got %s", dbs[0].Path())
+		}
+	})
+
+	t.Run("RemoveNonexistentDB", func(t *testing.T) {
+		db0, sqldb0 := testingutil.MustOpenDBs(t)
+		defer testingutil.MustCloseDBs(t, db0, sqldb0)
+
+		// Create store with one database and compaction levels
+		levels := litestream.CompactionLevels{
+			{Level: 0},
+			{Level: 1, Interval: 1 * time.Hour},
+		}
+		store := litestream.NewStore([]*litestream.DB{db0}, levels)
+		store.CompactionMonitorEnabled = false
+		if err := store.Open(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close(t.Context())
+
+		// Try to remove a database that doesn't exist
+		removed := store.RemoveDB("/nonexistent/database.db")
+		if removed {
+			t.Fatal("RemoveDB returned true for nonexistent database, expected false")
+		}
+
+		// Verify original database is still there
+		dbs := store.DBs()
+		if got := len(dbs); got != 1 {
+			t.Fatalf("expected 1 database after failed removal, got %d", got)
+		}
+	})
+
+	t.Run("RemoveAllDBs", func(t *testing.T) {
+		db0, sqldb0 := testingutil.MustOpenDBs(t)
+		defer testingutil.MustCloseDBs(t, db0, sqldb0)
+
+		db1, sqldb1 := testingutil.MustOpenDBs(t)
+		defer testingutil.MustCloseDBs(t, db1, sqldb1)
+
+		db2, sqldb2 := testingutil.MustOpenDBs(t)
+		defer testingutil.MustCloseDBs(t, db2, sqldb2)
+
+		// Create store with three databases and compaction levels
+		levels := litestream.CompactionLevels{
+			{Level: 0},
+			{Level: 1, Interval: 1 * time.Hour},
+		}
+		store := litestream.NewStore([]*litestream.DB{db0, db1, db2}, levels)
+		store.CompactionMonitorEnabled = false
+		if err := store.Open(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close(t.Context())
+
+		// Remove all databases one by one
+		if !store.RemoveDB(db0.Path()) {
+			t.Fatal("failed to remove db0")
+		}
+		if !store.RemoveDB(db1.Path()) {
+			t.Fatal("failed to remove db1")
+		}
+		if !store.RemoveDB(db2.Path()) {
+			t.Fatal("failed to remove db2")
+		}
+
+		// Verify store is now empty
+		dbs := store.DBs()
+		if got := len(dbs); got != 0 {
+			t.Fatalf("expected 0 databases after removing all, got %d", got)
+		}
+	})
+}

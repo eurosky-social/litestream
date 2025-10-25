@@ -35,16 +35,32 @@ func (c *DatabasesCommand) Run(_ context.Context, args []string) (err error) {
 	w := tabwriter.NewWriter(os.Stdout, 0, 8, 2, ' ', 0)
 	defer w.Flush()
 
-	fmt.Fprintln(w, "path\treplica")
+	fmt.Fprintln(w, "path\treplica\tsource")
 	for _, dbConfig := range config.DBs {
-		db, err := NewDBFromConfig(dbConfig)
-		if err != nil {
-			return err
-		}
+		// Handle directory configuration
+		if dbConfig.Directory != "" {
+			dbs, err := NewDBsFromDirectoryConfig(dbConfig)
+			if err != nil {
+				return err
+			}
+			for _, db := range dbs {
+				fmt.Fprintf(w, "%s\t%s\t%s\n",
+					db.Path(),
+					db.Replica.Client.Type(),
+					"directory:"+dbConfig.Directory)
+			}
+		} else {
+			// Handle single database configuration
+			db, err := NewDBFromConfig(dbConfig)
+			if err != nil {
+				return err
+			}
 
-		fmt.Fprintf(w, "%s\t%s\n",
-			db.Path(),
-			db.Replica.Client.Type())
+			fmt.Fprintf(w, "%s\t%s\t%s\n",
+				db.Path(),
+				db.Replica.Client.Type(),
+				"config")
+		}
 	}
 
 	return nil
@@ -54,6 +70,10 @@ func (c *DatabasesCommand) Run(_ context.Context, args []string) (err error) {
 func (c *DatabasesCommand) Usage() {
 	fmt.Printf(`
 The databases command lists all databases in the configuration file.
+
+This command supports both single database configurations and directory
+watching configurations. For directory watching, all databases found in
+the watched directories will be listed.
 
 Usage:
 
@@ -67,6 +87,12 @@ Arguments:
 
 	-no-expand-env
 	    Disables environment variable expansion in configuration file.
+
+Output Columns:
+
+	path     - Path to the database file
+	replica  - Type of replica (file, s3, gs, abs, sftp, nats)
+	source   - Source of database config (config or directory:<path>)
 
 `[1:],
 		DefaultConfigPath(),
