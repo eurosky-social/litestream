@@ -53,6 +53,9 @@ type ReplicateCommand struct {
 	// File descriptor management
 	fdLease *FDLease // manages FD slot reservations for database instances
 	fdTokens map[string]string // maps DB path -> FD lease token
+
+	// HTTP metrics server
+	httpServer *http.Server // metrics server, closed on shutdown
 }
 
 func NewReplicateCommand() *ReplicateCommand {
@@ -268,11 +271,30 @@ func (c *ReplicateCommand) Run(ctx context.Context) (err error) {
 
 		slog.Info("serving metrics on", "url", fmt.Sprintf("http://%s/metrics", hostport))
 		slog.Info("serving health endpoint on", "url", fmt.Sprintf("http://%s/health", hostport))
+
+		// Create HTTP server with graceful shutdown
+		mux := http.NewServeMux()
+		mux.Handle("/metrics", promhttp.Handler())
+		mux.Handle("/health", createHealthHandler(c, fdProvider))
+
+		c.httpServer = &http.Server{
+			Addr:    c.Config.Addr,
+			Handler: mux,
+		}
+
 		go func() {
-			http.Handle("/metrics", promhttp.Handler())
-			http.Handle("/health", createHealthHandler(c, fdProvider))
-			if err := http.ListenAndServe(c.Config.Addr, nil); err != nil {
+			if err := c.httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 				slog.Error("cannot start metrics server", "error", err)
+			}
+		}()
+
+		// Gracefully shutdown server when context cancels
+		go func() {
+			<-ctx.Done()
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := c.httpServer.Shutdown(shutdownCtx); err != nil {
+				slog.Warn("error shutting down metrics server", "error", err)
 			}
 		}()
 	}
