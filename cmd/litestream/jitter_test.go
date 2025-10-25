@@ -1,6 +1,7 @@
 package main
 
 import (
+	"math"
 	"testing"
 	"time"
 )
@@ -23,8 +24,11 @@ func TestBinaryJitter(t *testing.T) {
 
 	for _, tt := range tests {
 		result := binaryJitter(tt.index)
-		if result != tt.expected {
-			t.Errorf("binaryJitter(%d) = %f, want %f", tt.index, result, tt.expected)
+		// Use epsilon comparison for floating-point values
+		// Floating-point arithmetic can produce values like 0.6249999998 instead of 0.625
+		epsilon := 1e-9
+		if math.Abs(result-tt.expected) > epsilon {
+			t.Errorf("binaryJitter(%d) = %f, want %f (diff: %e)", tt.index, result, tt.expected, math.Abs(result-tt.expected))
 		}
 	}
 
